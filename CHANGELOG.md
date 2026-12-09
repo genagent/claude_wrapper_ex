@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.21.0...v0.22.0) (2026-12-09)
+
+
+### Features
+
+* **history:** typed record accessors, lines/2 and transcript fixtures ([#373](https://github.com/genagent/claude_wrapper_ex/issues/373)) ([9381c93](https://github.com/genagent/claude_wrapper_ex/commit/9381c93283d5c03c8c3e7b8df00d40922ae0f5fa)), closes [#372](https://github.com/genagent/claude_wrapper_ex/issues/372)
+
 ## [0.21.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.20.0...v0.21.0) (2026-12-09)
 
 
