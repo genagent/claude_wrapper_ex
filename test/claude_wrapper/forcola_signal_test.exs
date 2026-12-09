@@ -7,7 +7,13 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
 
   The fake CLI is the Perl script from `ClaudeWrapper.PortSignalTest`: it
   logs INT and TERM to a file and would otherwise run for 30 s. With
-  `IGNORE_INT` set it ignores SIGINT, standing in for a CLI with no handler.
+  `IGNORE_INT` set it logs INT with a timestamp and keeps running, standing
+  in for a CLI that does not stop on SIGINT; TERM is logged with a timestamp
+  too, so the grace between them can be measured.
+
+  Timeouts are 1.5 s: the fake must have installed its handlers
+  before the first signal, or the signal takes its default action and
+  nothing is logged (#375).
   """
   use ExUnit.Case, async: true
 
@@ -17,20 +23,27 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   alias ClaudeWrapper.{Config, DuplexSession, Error, Query, Runner}
   alias ClaudeWrapper.DuplexSession.Adapter
 
+  # Long enough for the fake to start on a loaded CI runner (#375).
+  @timeout 1_500
+
   defp fake(dir) do
     path = Path.join(dir, "fake_claude")
 
     File.write!(path, """
     #!/usr/bin/perl
+    use Time::HiRes qw(time sleep);
     $| = 1;
     my $log = $ENV{SIGNAL_LOG};
     sub note { open(my $fh, '>>', $log); print $fh "$_[0]\\n"; close($fh); }
-    if ($ENV{IGNORE_INT}) { $SIG{INT} = 'IGNORE'; } else { $SIG{INT} = sub { note("INT"); exit 0 }; }
-    $SIG{TERM} = sub { note("TERM"); exit 0 };
+    sub stamp { sprintf("%.3f", time) }
+    if ($ENV{IGNORE_INT}) { $SIG{INT} = sub { note("INT-ignored " . stamp()) }; }
+    else { $SIG{INT} = sub { note("INT"); exit 0 }; }
+    $SIG{TERM} = sub { note("TERM " . stamp()); exit 0 };
     $SIG{PIPE} = 'IGNORE';
     note("start $$");
     print qq({"type":"system","subtype":"init","session_id":"s"}\\n);
-    sleep 30;
+    my $end = time + 30;
+    sleep(0.1) while time < $end;
     note("timeout");
     """)
 
@@ -76,7 +89,7 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   end
 
   test "a one-shot timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
 
     assert {:error, %Error{kind: :timeout}} = Query.execute(Query.new("p"), config)
     assert await_log(log, "INT") =~ "start"
@@ -84,7 +97,7 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   end
 
   test "an observed one-shot timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
 
     assert {:error, %Error{kind: :timeout}} =
              Query.execute(Query.new("p"), config, session_observer: {self(), make_ref()})
@@ -93,7 +106,7 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   end
 
   test "an evidenced one-shot timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
     ref = make_ref()
 
     assert {:error, %Error{kind: :timeout}} =
@@ -104,7 +117,7 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   end
 
   test "a stream timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
 
     events = Query.new("p") |> Query.stream(config) |> Enum.to_list()
     assert List.last(events).data["error"] == "stream_truncated"
@@ -130,29 +143,31 @@ defmodule ClaudeWrapper.ForcolaSignalTest do
   end
 
   test "a CLI that ignores INT is stopped by TERM after the grace", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300, env: [{"IGNORE_INT", "1"}])
-    started = System.monotonic_time(:millisecond)
+    {config, log} = config(dir, timeout: @timeout, env: [{"IGNORE_INT", "1"}])
 
     assert {:error, %Error{kind: :timeout}} = Query.execute(Query.new("p"), config)
 
-    await_log(log, "TERM")
-    assert System.monotonic_time(:millisecond) - started >= 2_000
+    assert grace_ms(await_log(log, "TERM")) >= 1_900
   end
 
   test "a caller's interrupt pair replaces the default", %{tmp_dir: dir} do
     {config, log} =
       config(dir,
-        timeout: 300,
+        timeout: @timeout,
         env: [{"IGNORE_INT", "1"}],
         runner_options: [interrupt_signal: :int, interrupt_grace_ms: 100]
       )
 
-    started = System.monotonic_time(:millisecond)
-
     assert {:error, %Error{kind: :timeout}} =
              Query.execute(Query.new("p"), config, execution_observer: {self(), make_ref()})
 
-    await_log(log, "TERM")
-    assert System.monotonic_time(:millisecond) - started < 2_000
+    assert grace_ms(await_log(log, "TERM")) < 1_000
+  end
+
+  # Milliseconds between the INT and the TERM an IGNORE_INT fake logged.
+  defp grace_ms(log) do
+    [_, int] = Regex.run(~r/INT-ignored (\S+)/, log)
+    [_, term] = Regex.run(~r/TERM (\S+)/, log)
+    round((String.to_float(term) - String.to_float(int)) * 1_000)
   end
 end

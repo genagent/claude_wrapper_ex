@@ -17,6 +17,11 @@ defmodule ClaudeWrapper.PortSignalTest do
 
   @moduletag :tmp_dir
 
+  # Long enough for the fake to install its handlers before the timeout's
+  # INT: Runner.Port starts it with SIGINT ignored, so an earlier INT is
+  # dropped and only the TERM step is seen (#375).
+  @timeout 1_500
+
   defp fake(dir) do
     path = Path.join(dir, "fake_claude")
 
@@ -70,15 +75,33 @@ defmodule ClaudeWrapper.PortSignalTest do
     end
   end
 
+  defp await_file(path, deadline_ms) do
+    do_await_file(path, System.monotonic_time(:millisecond) + deadline_ms)
+  end
+
+  defp do_await_file(path, deadline) do
+    cond do
+      File.exists?(path) ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("#{path} not written")
+
+      true ->
+        Process.sleep(25)
+        do_await_file(path, deadline)
+    end
+  end
+
   test "a one-shot timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
 
     assert {:error, %ClaudeWrapper.Error{kind: :timeout}} = Query.execute(Query.new("p"), config)
     assert await_log(log, "INT") =~ "start"
   end
 
   test "a stream timeout sends INT", %{tmp_dir: dir} do
-    {config, log} = config(dir, timeout: 300)
+    {config, log} = config(dir, timeout: @timeout)
 
     events = Query.new("p") |> Query.stream(config) |> Enum.to_list()
     assert List.last(events).data["error"] == "stream_truncated"
@@ -157,13 +180,18 @@ defmodule ClaudeWrapper.PortSignalTest do
     # A disposable BEAM runs the wrapper against the fake and is SIGKILLed
     # once the fake has started; the shell supervisor (one-shot) or the
     # lifeline (duplex) outlives it and signals claude.
-    defp run_in_doomed_beam(dir, code) do
+    # With `ready: true` the script writes a marker file once `code` has
+    # returned (`ready` is bound to its path), and the BEAM is killed only
+    # after that; otherwise once the fake has started (#375).
+    defp run_in_doomed_beam(dir, code, opts \\ []) do
       {config, log} = config(dir)
+      ready = Path.join(dir, "ready")
       paths = Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
       pa = Enum.flat_map(paths, &["-pa", &1])
 
       script = """
       config = ClaudeWrapper.Config.new(binary: #{inspect(config.binary)}, env: #{inspect(config.env)}, timeout: 60_000)
+      ready = #{inspect(ready)}
       #{code}
       Process.sleep(:infinity)
       """
@@ -177,6 +205,7 @@ defmodule ClaudeWrapper.PortSignalTest do
 
       {:os_pid, beam_pid} = Port.info(beam, :os_pid)
       await_log(log, "start", 20_000)
+      if opts[:ready], do: await_file(ready, 20_000)
       System.cmd("kill", ["-KILL", Integer.to_string(beam_pid)])
       log
     end
@@ -195,10 +224,15 @@ defmodule ClaudeWrapper.PortSignalTest do
     @tag timeout: 60_000
     test "the duplex lifeline signals claude", %{tmp_dir: dir} do
       log =
-        run_in_doomed_beam(dir, """
-        {:ok, _} = GenServer.start(ClaudeWrapper.DuplexSession, config: config,
-          adapter: ClaudeWrapper.DuplexSession.Adapter.Port, args_override: [])
-        """)
+        run_in_doomed_beam(
+          dir,
+          """
+          {:ok, _} = GenServer.start(ClaudeWrapper.DuplexSession, config: config,
+            adapter: ClaudeWrapper.DuplexSession.Adapter.Port, args_override: [])
+          File.write!(ready, "")
+          """,
+          ready: true
+        )
 
       await_log(log, "INT")
     end
