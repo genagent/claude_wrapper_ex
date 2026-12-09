@@ -203,12 +203,20 @@ defmodule ClaudeWrapper.Runner.CollectorTest do
       end
     end
 
-    spawn(fn -> send(test, {:outcome, Collector.run(run, nil)}) end)
+    # The caller stays alive: its exit would let the watcher end normally
+    # before the helper retires it (#375).
+    caller =
+      spawn(fn ->
+        send(test, {:outcome, Collector.run(run, nil)})
+        receive do: (:stop -> :ok)
+      end)
+
     assert_receive {:helper, helper, watcher}, 1_000
     monitor = Process.monitor(watcher)
     send(helper, :finish)
     assert_receive {:outcome, {:done, :finished, _stats}}, 1_000
     assert_receive {:DOWN, ^monitor, :process, ^watcher, :killed}, 1_000
+    send(caller, :stop)
   end
 
   test "no private messages linger after completion" do
