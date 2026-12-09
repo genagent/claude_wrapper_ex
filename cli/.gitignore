@@ -1,0 +1,4 @@
+/_build/
+/deps/
+/claudew
+erl_crash.dump
