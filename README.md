@@ -17,7 +17,7 @@ The long-lived mode speaks the same duplex protocol the official `@anthropic-ai/
 ## Native CLI compatibility
 
 The emitted query/resident and command argv are checked against Claude Code
-2.1.220 and 2.1.309 in pinned PR CI. Run `mix claude.contract` with
+2.1.220, 2.1.309 and 2.1.340 in pinned PR CI. Run `mix claude.contract` with
 `CLAUDE_CONTRACT_BIN` selecting an executable and optionally
 `CLAUDE_CONTRACT_VERSION` requiring its exact reported version. The task uses
 only native version/help and missing-operand parsing; its command construction
