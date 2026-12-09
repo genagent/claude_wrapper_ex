@@ -88,10 +88,12 @@ defmodule ClaudeWrapper.History do
   without prescribing a representation for the conversation -- callers
   render however they want.
 
-  Three levels of granularity:
+  Exploring the history root:
 
     * `list_projects/2` -- enumerate project directories with summary
       metadata (session count, latest activity).
+    * `list_session_files/1` -- discover transcript paths without reading
+      their contents.
     * `list_sessions/2` -- enumerate session files (all projects, or one
       via the `:slug` option) with summary metadata.
     * `read_session/2` -- parse a session into typed
@@ -490,7 +492,7 @@ defmodule ClaudeWrapper.History do
   def resolve_session(%__MODULE__{}, ""), do: {:error, Error.new(:not_found, reason: "")}
 
   def resolve_session(%__MODULE__{} = h, ref) when is_binary(ref) do
-    with {:ok, candidates} <- session_files(h) do
+    with {:ok, candidates} <- list_session_files(h) do
       candidates
       |> Enum.filter(fn {id, _path, _slug} -> String.starts_with?(id, ref) end)
       |> pick_match(ref)
@@ -514,9 +516,34 @@ defmodule ClaudeWrapper.History do
     end
   end
 
-  # Every `{session_id, path, slug}` under the root, in slug then id order.
-  # A light directory scan: no project or session summaries are built.
-  defp session_files(%__MODULE__{root: root}) do
+  @doc """
+  List `{session_id, path, project_slug}` tuples in project slug then
+  filename order. The same id in two projects produces two entries.
+
+  Only regular `.jsonl` files directly inside project directories are
+  listed. The scan checks file metadata without reading transcripts, so
+  empty and malformed files are included and nested subagent logs are
+  skipped. As in `resolve_session/2`, the scan follows symbolic links to
+  projects and files. A listed path may therefore point outside the
+  history root. Use `list_sessions/2` when you need summaries.
+
+  A missing root returns `{:ok, []}`. Other errors listing the root return
+  `{:error, %ClaudeWrapper.Error{kind: :io}}`. The scan skips projects it
+  cannot list and entries it cannot stat.
+
+  For example, select one project before reading from saved positions
+  keyed by path:
+
+      {:ok, files} = ClaudeWrapper.History.list_session_files(history)
+
+      for {id, path, ^project_slug} <- files do
+        position = Map.get(positions, path, %ClaudeWrapper.History.Position{})
+        {id, ClaudeWrapper.History.read_chunk(path, position, max_bytes: 65_536)}
+      end
+  """
+  @spec list_session_files(t()) ::
+          {:ok, [{String.t(), Path.t(), String.t()}]} | {:error, Error.t()}
+  def list_session_files(%__MODULE__{root: root}) do
     case File.ls(root) do
       {:ok, names} ->
         files =

@@ -97,6 +97,35 @@ defmodule ClaudeWrapper.HistoryTest do
     end
   end
 
+  describe "list_session_files/1" do
+    test "lists each top-level transcript in project and filename order", %{root: root} do
+      a = Path.join(root, "-a")
+      b = Path.join(root, "-b")
+      other = write_session(b, "same", ["malformed"])
+      same = write_session(a, "same", ["{}"])
+      empty = Path.join(a, "empty.jsonl")
+      File.touch!(Path.join(root, "not-a-project"))
+      File.touch!(empty)
+      File.touch!(Path.join(a, "ignore.txt"))
+      File.mkdir!(Path.join(a, "directory.jsonl"))
+      write_session(Path.join([a, "same", "subagents"]), "nested", ["{}"])
+
+      assert {:ok, [{"empty", ^empty, "-a"}, {"same", ^same, "-a"}, {"same", ^other, "-b"}]} =
+               History.list_session_files(History.at(root))
+
+      assert {:ok, {^same, "-a"}} = History.resolve_session(History.at(root), "sam")
+    end
+
+    test "distinguishes a missing root from a root that is a file", %{root: root} do
+      path = Path.join(root, "missing")
+      assert {:ok, []} = History.list_session_files(History.at(path))
+      File.touch!(path)
+
+      assert {:error, %ClaudeWrapper.Error{kind: :io, reason: :enotdir}} =
+               History.list_session_files(History.at(path))
+    end
+  end
+
   describe "list_sessions/2" do
     setup %{root: root} do
       a = Path.join(root, "-projA")
