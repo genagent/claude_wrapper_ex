@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        claude: ["2.1.220", "2.1.309"]
+        claude: ["2.1.220", "2.1.309", "2.1.340"]
     steps:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
