@@ -122,14 +122,24 @@ defmodule ClaudeWrapper.History do
   a read and gives each record's byte offset; `Position.before_end/2`
   starts near the end of a long transcript. `follow/2` wraps them in a
   lazy stream that polls for new records. `find_session/2` gives a
-  session's path. Same semantics as the Rust crate's
-  `read_transcript_from` / `read_transcript_chunk` / `TranscriptPosition`.
+  session's path. `lines/2` reads one line at a time, as written, without
+  checking the position. Same semantics as the Rust crate's
+  `read_transcript_from` / `read_transcript_chunk` / `TranscriptPosition` /
+  `TranscriptLines`.
 
       {:ok, {path, _slug}} = ClaudeWrapper.History.find_session(root, id)
 
       path
       |> ClaudeWrapper.History.follow(from: :start, idle_timeout: 30_000)
       |> Enum.each(&IO.inspect/1)
+
+  ## What a record means
+
+  `ClaudeWrapper.History.Entry` has typed accessors for the parts of a
+  record that would otherwise need knowledge of the format: `cwd/1`,
+  `content/1`, `prompt_origin/1`, `tool_calls/1`, `tool_results/1`,
+  `turn_end/1`, `interruption/1` and more. They are tested against a
+  sample transcript from each tested CLI version.
 
   ## Slug encoding
 
@@ -158,7 +168,17 @@ defmodule ClaudeWrapper.History do
   """
 
   alias ClaudeWrapper.Error
-  alias ClaudeWrapper.History.{Follow, Position, ProjectSummary, SessionLog, SessionSummary}
+
+  alias ClaudeWrapper.History.{
+    Entry,
+    Follow,
+    Line,
+    Lines,
+    Position,
+    ProjectSummary,
+    SessionLog,
+    SessionSummary
+  }
 
   @enforce_keys [:root]
   defstruct [:root]
@@ -185,20 +205,33 @@ defmodule ClaudeWrapper.History do
           | {:sort, sort()}
           | {:slug, String.t() | nil}
 
-  @typedoc "A `user` entry's fields."
+  @typedoc """
+  A `user` entry's fields.
+
+  `:rest` holds every other field of the record, keyed as Claude Code
+  wrote it (camelCase, e.g. `"promptSource"`). Read it with
+  `ClaudeWrapper.History.Entry.field/2` and the other accessors there.
+  """
   @type user_entry :: %{
           uuid: String.t() | nil,
           timestamp: String.t() | nil,
           cwd: String.t() | nil,
           git_branch: String.t() | nil,
-          message: term()
+          message: term(),
+          rest: map()
         }
 
-  @typedoc "An `assistant` entry's fields."
+  @typedoc """
+  An `assistant` entry's fields.
+
+  `:rest` holds every other field of the record, as for
+  `t:user_entry/0`.
+  """
   @type assistant_entry :: %{
           uuid: String.t() | nil,
           timestamp: String.t() | nil,
-          message: term()
+          message: term(),
+          rest: map()
         }
 
   @typedoc """
@@ -206,6 +239,9 @@ defmodule ClaudeWrapper.History do
 
   `:user` and `:assistant` carry typed fields; every other entry type
   is `{:other, type_tag, raw}` with the raw decoded JSON map.
+  `ClaudeWrapper.History.Entry` reads what a record means (content, tool
+  calls and results, where a prompt came from, the end of a turn) from
+  any of them.
   """
   @type entry ::
           {:user, user_entry()}
@@ -330,10 +366,17 @@ defmodule ClaudeWrapper.History do
   def assistant_texts(%SessionLog{entries: entries}) do
     entries
     |> Enum.flat_map(fn
-      {:assistant, %{message: message}} -> [message_text(message)]
+      {:assistant, _} = entry -> [answer_text(entry)]
       _ -> []
     end)
     |> Enum.reject(&(&1 == ""))
+  end
+
+  # The non-empty text blocks of an entry, joined. Unlike `Entry.text/1`,
+  # an empty text block adds no blank line.
+  defp answer_text(entry) do
+    for({:text, text} when text != "" <- Entry.content(entry), do: text)
+    |> Enum.join("\n")
   end
 
   @doc """
@@ -601,6 +644,42 @@ defmodule ClaudeWrapper.History do
   def follow(path, opts \\ []), do: Follow.follow(path, opts)
 
   @doc """
+  A lazy stream of a transcript's lines, one `ClaudeWrapper.History.Line`
+  at a time, holding only that line in memory.
+
+  Unlike `read_chunk/3` this gives every line as written -- also a blank
+  one or one that is not JSON -- with its byte offset and line end, and
+  does not check that the file is the one an offset came from. Parse a
+  line with `ClaudeWrapper.History.Line.entry/1`. The stream ends at the
+  end of the file; an incomplete last line is not given. To read on
+  later, start again from the last line's `offset + byte_size(bytes)`.
+
+  Raises `ClaudeWrapper.Error` (`kind: :io`) when enumerated if the file
+  cannot be read, or if `:from` is past its end (`reason: :eof`).
+
+  ## Options
+
+    * `:from` - a byte offset (default `0`), or `{:before_end, bytes}` to
+      start that many bytes before the end of the file (or at the start
+      of a shorter one). From a place inside a line, reading starts at the
+      next one.
+    * `:max_line_bytes` - cut lines after this many bytes, counting the
+      line end (default: no limit; `0` reads as `1`). A cut line is given
+      without its line end, and the rest of it is passed over and never
+      held in memory.
+
+      path
+      |> ClaudeWrapper.History.lines(from: {:before_end, 64 * 1024})
+      |> Stream.map(&ClaudeWrapper.History.Line.entry/1)
+      |> Enum.flat_map(fn
+        {:ok, entry} -> [ClaudeWrapper.History.Entry.turn_end(entry)]
+        :error -> []
+      end)
+  """
+  @spec lines(Path.t(), keyword()) :: Enumerable.t(Line.t())
+  def lines(path, opts \\ []), do: Lines.stream(path, opts)
+
+  @doc """
   Derive Claude Code's project-directory slug for a filesystem path,
   matching the CLI: the path is canonicalized (best-effort symlink
   resolution) and then every character that is not a letter or digit
@@ -813,19 +892,6 @@ defmodule ClaudeWrapper.History do
   defp text_block(%{"type" => "text", "text" => t}) when is_binary(t), do: t
   defp text_block(_), do: ""
 
-  # Reduce a message map to its text: string content verbatim, a content
-  # list to its joined `"text"` blocks, anything else to "".
-  defp message_text(%{"content" => content}) when is_binary(content), do: content
-
-  defp message_text(%{"content" => content}) when is_list(content) do
-    content
-    |> Enum.map(&text_block/1)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n")
-  end
-
-  defp message_text(_), do: ""
-
   # -- full session parse --------------------------------------------
 
   defp parse_session(path, session_id, slug) do
@@ -848,7 +914,8 @@ defmodule ClaudeWrapper.History do
        timestamp: map["timestamp"],
        cwd: map["cwd"],
        git_branch: map["gitBranch"],
-       message: Map.get(map, "message")
+       message: Map.get(map, "message"),
+       rest: Map.drop(map, ~w(type uuid timestamp cwd gitBranch message))
      }}
   end
 
@@ -857,7 +924,8 @@ defmodule ClaudeWrapper.History do
      %{
        uuid: map["uuid"],
        timestamp: map["timestamp"],
-       message: Map.get(map, "message")
+       message: Map.get(map, "message"),
+       rest: Map.drop(map, ~w(type uuid timestamp message))
      }}
   end
 
