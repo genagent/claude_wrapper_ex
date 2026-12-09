@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.20.0...v0.21.0) (2026-12-09)
+
+
+### Features
+
+* **history:** follow API (read_from, read_chunk, follow, Position) ([#368](https://github.com/genagent/claude_wrapper_ex/issues/368)) ([44ae6de](https://github.com/genagent/claude_wrapper_ex/commit/44ae6de22a564f27d6b38975cc2862407dbb8e35))
+* **history:** latest_session/3 and resolve_session/2 ([#370](https://github.com/genagent/claude_wrapper_ex/issues/370)) ([4d9cce6](https://github.com/genagent/claude_wrapper_ex/commit/4d9cce652fc77c7e19061fcc9d44bbba1801b619))
+
 ## [0.20.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.19.0...v0.20.0) (2026-11-10)
 
 
