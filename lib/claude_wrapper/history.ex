@@ -97,6 +97,15 @@ defmodule ClaudeWrapper.History do
     * `read_session/2` -- parse a session into typed
       `t:entry/0` values.
 
+  ## Looking up one session
+
+    * `latest_session/3` -- the newest session recorded for a working
+      directory.
+    * `resolve_session/2` -- a full session id or a unique id prefix, as a
+      user would type it; an ambiguous prefix returns an
+      `%ClaudeWrapper.Error{kind: :ambiguous}` listing the matching ids.
+    * `find_session/2` -- an exact session id only.
+
   ## Liberal parsing
 
   Each line is parsed independently; malformed lines are skipped rather
@@ -368,6 +377,132 @@ defmodule ClaudeWrapper.History do
   defp session_in_project(%__MODULE__{} = h, project, session_id) do
     candidate = Path.join([h.root, project.slug, session_id <> ".jsonl"])
     if File.regular?(candidate), do: {:ok, {candidate, project.slug}}
+  end
+
+  @doc """
+  The newest session recorded for a working directory.
+
+  The project directory is derived with `project_slug/1`, and sessions are
+  ordered by their last recorded timestamp, the same ordering as
+  `sessions_for_path(history, dir, sort: :recency_desc)`. Sessions with no
+  recorded timestamp sort last.
+
+  Options:
+
+    * `:include_empty` -- consider sessions with no `user` or `assistant`
+      messages (default `false`, unlike the listing functions: a session
+      file holding only bookkeeping lines is rarely the one to resume)
+
+  Returns `{:ok, %SessionSummary{}}`, or `{:error, %ClaudeWrapper.Error{kind:
+  :not_found}}` (`:reason` is `dir`) when the directory has no matching
+  session.
+
+      {:ok, root} = ClaudeWrapper.History.home()
+      {:ok, latest} = ClaudeWrapper.History.latest_session(root, File.cwd!())
+      latest.session_id
+  """
+  @spec latest_session(t(), String.t(), [{:include_empty, boolean()}]) ::
+          {:ok, SessionSummary.t()} | {:error, Error.t()}
+  def latest_session(%__MODULE__{} = h, dir, opts \\ []) when is_binary(dir) do
+    list_opts = [
+      include_empty: Keyword.get(opts, :include_empty, false),
+      sort: :recency_desc,
+      limit: 1
+    ]
+
+    case sessions_for_path(h, dir, list_opts) do
+      {:ok, [latest]} -> {:ok, latest}
+      {:ok, []} -> {:error, Error.new(:not_found, reason: dir)}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc """
+  Resolve a session reference -- a full session id or a unique id prefix --
+  to its on-disk path and project slug, searching every project directory.
+
+  An exact id match wins over prefix matches, so a full id that is also a
+  prefix of a longer id still resolves to itself. Returns the same shape as
+  `find_session/2`; the resolved full id is `Path.basename(path, ".jsonl")`.
+
+    * `{:ok, {path, slug}}` -- exactly one session matches
+    * `{:error, %ClaudeWrapper.Error{kind: :ambiguous}}` -- the prefix matches
+      more than one session id; `:reason` is the sorted list of matching ids
+    * `{:error, %ClaudeWrapper.Error{kind: :not_found}}` -- nothing matches,
+      or `ref` is empty (`:reason` is `ref`)
+
+  When the same id exists under more than one project, the first project by
+  slug wins, as with `find_session/2`.
+
+      {:ok, root} = ClaudeWrapper.History.home()
+
+      case ClaudeWrapper.History.resolve_session(root, "3f2a") do
+        {:ok, {path, _slug}} -> Path.basename(path, ".jsonl")
+        {:error, %ClaudeWrapper.Error{kind: :ambiguous, reason: ids}} -> ids
+        {:error, %ClaudeWrapper.Error{kind: :not_found}} -> nil
+      end
+  """
+  @spec resolve_session(t(), String.t()) ::
+          {:ok, {String.t(), String.t()}} | {:error, Error.t()}
+  def resolve_session(%__MODULE__{}, ""), do: {:error, Error.new(:not_found, reason: "")}
+
+  def resolve_session(%__MODULE__{} = h, ref) when is_binary(ref) do
+    with {:ok, candidates} <- session_files(h) do
+      candidates
+      |> Enum.filter(fn {id, _path, _slug} -> String.starts_with?(id, ref) end)
+      |> pick_match(ref)
+    end
+  end
+
+  # An exact id wins; otherwise the prefix matches must name one id.
+  defp pick_match(matches, ref) do
+    case Enum.find(matches, fn {id, _path, _slug} -> id == ref end) do
+      {_id, path, slug} -> {:ok, {path, slug}}
+      nil -> unique_match(matches, ref)
+    end
+  end
+
+  defp unique_match([], ref), do: {:error, Error.new(:not_found, reason: ref)}
+
+  defp unique_match([{_id, path, slug} | _] = matches, _ref) do
+    case matches |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort() do
+      [_one] -> {:ok, {path, slug}}
+      ids -> {:error, Error.new(:ambiguous, reason: ids)}
+    end
+  end
+
+  # Every `{session_id, path, slug}` under the root, in slug then id order.
+  # A light directory scan: no project or session summaries are built.
+  defp session_files(%__MODULE__{root: root}) do
+    case File.ls(root) do
+      {:ok, names} ->
+        files =
+          names
+          |> Enum.sort()
+          |> Enum.flat_map(fn slug -> session_files_in(Path.join(root, slug), slug) end)
+
+        {:ok, files}
+
+      {:error, :enoent} ->
+        {:ok, []}
+
+      {:error, reason} ->
+        {:error, Error.io(reason)}
+    end
+  end
+
+  defp session_files_in(dir, slug) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        names
+        |> Enum.filter(&String.ends_with?(&1, ".jsonl"))
+        |> Enum.sort()
+        |> Enum.map(fn name -> {Path.basename(name, ".jsonl"), Path.join(dir, name), slug} end)
+        |> Enum.filter(fn {_id, path, _slug} -> File.regular?(path) end)
+
+      {:error, _} ->
+        []
+    end
   end
 
   @doc """

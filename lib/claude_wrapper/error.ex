@@ -105,6 +105,10 @@ defmodule ClaudeWrapper.Error do
     * `:no_session` -- a REPL helper was used with no active session
     * `:not_found` -- a requested resource does not exist (`:reason`
       identifies it)
+    * `:ambiguous` -- a reference matched more than one resource, e.g. a
+      session id prefix in `ClaudeWrapper.History.resolve_session/2`
+      (`:reason` is the sorted list of matching ids). Elixir-only for now;
+      the Rust crate has no equivalent variant yet
     * `:already_exists` -- a create-new target already exists
       (`:reason`)
     * `:invalid_stem` -- an invalid file stem / identifier (`:reason`)
@@ -168,6 +172,7 @@ defmodule ClaudeWrapper.Error do
           | :cannot_defer_again
           | :no_session
           | :not_found
+          | :ambiguous
           | :already_exists
           | :invalid_stem
           | :no_home
@@ -338,6 +343,11 @@ defmodule ClaudeWrapper.Error do
     do: "not found: #{inspect(reason)}"
 
   defp default_message(%{kind: :not_found}), do: "not found"
+
+  defp default_message(%{kind: :ambiguous, reason: [_ | _] = ids}),
+    do: "ambiguous: #{length(ids)} matches: #{Enum.join(ids, ", ")}"
+
+  defp default_message(%{kind: :ambiguous}), do: "ambiguous reference"
   defp default_message(%{kind: :already_exists, reason: r}), do: "already exists: #{inspect(r)}"
   defp default_message(%{kind: :invalid_stem, reason: r}), do: "invalid identifier: #{inspect(r)}"
   defp default_message(%{kind: :no_home}), do: "could not determine the user home directory"

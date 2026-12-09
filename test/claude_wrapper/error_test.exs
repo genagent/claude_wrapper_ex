@@ -112,6 +112,13 @@ defmodule ClaudeWrapper.ErrorTest do
       assert Error.message(Error.new(:not_found)) == "not found"
     end
 
+    test "derives a default for :ambiguous listing the matches" do
+      assert Error.message(Error.new(:ambiguous, reason: ["ab1", "ab2"])) ==
+               "ambiguous: 2 matches: ab1, ab2"
+
+      assert Error.message(Error.new(:ambiguous)) == "ambiguous reference"
+    end
+
     test "derives a default for :version_mismatch from the reason map" do
       found = %ClaudeWrapper.CliVersion{major: 2, minor: 1, patch: 71}
       minimum = %ClaudeWrapper.CliVersion{major: 2, minor: 2, patch: 0}

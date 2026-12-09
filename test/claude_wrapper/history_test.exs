@@ -237,6 +237,134 @@ defmodule ClaudeWrapper.HistoryTest do
     end
   end
 
+  describe "latest_session/3" do
+    setup %{root: root} do
+      cwd = Path.join(System.tmp_dir!(), "cwx_latest_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(cwd)
+      on_exit(fn -> File.rm_rf!(cwd) end)
+      {:ok, cwd: cwd, dir: Path.join(root, History.project_slug(cwd))}
+    end
+
+    test "returns the session with the newest recorded timestamp", %{root: root} = ctx do
+      # Names sort opposite to recency, so name order cannot pass by accident.
+      write_session(ctx.dir, "a-newest", [
+        user("2026-01-01T00:00:00Z", "old start"),
+        assistant("2026-03-01T00:00:00Z", "latest reply")
+      ])
+
+      write_session(ctx.dir, "b-middle", [user("2026-02-01T00:00:00Z", "mid")])
+      write_session(ctx.dir, "c-oldest", [user("2026-01-15T00:00:00Z", "old")])
+      write_session(Path.join(root, "-elsewhere"), "z", [user("2027-01-01T00:00:00Z", "other")])
+
+      assert {:ok, %SessionSummary{session_id: "a-newest", last_timestamp: ts}} =
+               History.latest_session(History.at(root), ctx.cwd)
+
+      assert ts == "2026-03-01T00:00:00Z"
+    end
+
+    test "agrees with sessions_for_path sorted by recency", %{root: root} = ctx do
+      write_session(ctx.dir, "s1", [user("2026-01-02T00:00:00Z", "x")])
+      write_session(ctx.dir, "s2", [user("2026-01-03T00:00:00Z", "y")])
+      h = History.at(root)
+
+      {:ok, [first | _]} = History.sessions_for_path(h, ctx.cwd, sort: :recency_desc)
+      assert {:ok, ^first} = History.latest_session(h, ctx.cwd)
+    end
+
+    test "no sessions for the directory is :not_found", %{root: root, cwd: cwd} do
+      write_session(Path.join(root, "-elsewhere"), "z", [user("2026-01-01T00:00:00Z", "x")])
+
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found, reason: ^cwd}} =
+               History.latest_session(History.at(root), cwd)
+
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found}} =
+               History.latest_session(History.at("/no/such/history/root"), cwd)
+    end
+
+    test "skips empty sessions unless include_empty: true", %{root: root} = ctx do
+      write_session(ctx.dir, "real", [user("2026-01-01T00:00:00Z", "x")])
+
+      write_session(ctx.dir, "empty", [
+        ~s({"type":"queue-operation","operation":"enqueue","timestamp":"2026-05-01T00:00:00Z"})
+      ])
+
+      h = History.at(root)
+
+      assert {:ok, %SessionSummary{session_id: "real"}} = History.latest_session(h, ctx.cwd)
+
+      assert {:ok, %SessionSummary{session_id: "empty", message_count: 0}} =
+               History.latest_session(h, ctx.cwd, include_empty: true)
+    end
+
+    test "only empty sessions is :not_found by default", %{root: root} = ctx do
+      write_session(ctx.dir, "empty", [~s({"type":"queue-operation","operation":"enqueue"})])
+
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found}} =
+               History.latest_session(History.at(root), ctx.cwd)
+    end
+  end
+
+  describe "resolve_session/2" do
+    setup %{root: root} do
+      write_session(Path.join(root, "-projA"), "3f2a9c01-aaaa", [
+        user("2026-01-01T00:00:00Z", "a")
+      ])
+
+      write_session(Path.join(root, "-projA"), "3f2a9c01", [user("2026-01-02T00:00:00Z", "b")])
+      write_session(Path.join(root, "-projB"), "3f2b0000", [user("2026-01-03T00:00:00Z", "c")])
+      write_session(Path.join(root, "-projB"), "7d1e0000", [user("2026-01-04T00:00:00Z", "d")])
+      {:ok, h: History.at(root)}
+    end
+
+    test "a full id resolves like find_session", %{h: h} do
+      assert {:ok, {path, "-projB"}} = History.resolve_session(h, "7d1e0000")
+      assert History.find_session(h, "7d1e0000") == {:ok, {path, "-projB"}}
+    end
+
+    test "a unique prefix resolves to its session", %{h: h} do
+      assert {:ok, {path, "-projB"}} = History.resolve_session(h, "7d")
+      assert Path.basename(path, ".jsonl") == "7d1e0000"
+
+      assert {:ok, {path, "-projA"}} = History.resolve_session(h, "3f2a9c01-")
+      assert Path.basename(path, ".jsonl") == "3f2a9c01-aaaa"
+    end
+
+    test "an ambiguous prefix lists the matching ids", %{h: h} do
+      assert {:error, %ClaudeWrapper.Error{kind: :ambiguous, reason: ids} = err} =
+               History.resolve_session(h, "3f2")
+
+      assert ids == ["3f2a9c01", "3f2a9c01-aaaa", "3f2b0000"]
+      assert Exception.message(err) =~ "3f2a9c01-aaaa"
+    end
+
+    test "an exact id wins over longer ids it is a prefix of", %{h: h} do
+      assert {:ok, {path, "-projA"}} = History.resolve_session(h, "3f2a9c01")
+      assert Path.basename(path, ".jsonl") == "3f2a9c01"
+    end
+
+    test "the same id in two projects resolves to the first project", %{root: root, h: h} do
+      write_session(Path.join(root, "-projC"), "7d1e0000", [user("2026-01-05T00:00:00Z", "e")])
+
+      assert {:ok, {_path, "-projB"}} = History.resolve_session(h, "7d1e")
+      assert {:ok, {_path, "-projB"}} = History.resolve_session(h, "7d1e0000")
+    end
+
+    test "no match, or an empty ref, is :not_found", %{h: h} do
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found, reason: "ffff"}} =
+               History.resolve_session(h, "ffff")
+
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found, reason: ""}} =
+               History.resolve_session(h, "")
+
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found}} =
+               History.resolve_session(History.at("/no/such/history/root"), "3f")
+    end
+
+    test "find_session still matches exact ids only", %{h: h} do
+      assert {:error, %ClaudeWrapper.Error{kind: :not_found}} = History.find_session(h, "7d")
+    end
+  end
+
   describe "assistant_texts/1 and last_answer/1" do
     defp asst(content),
       do: {:assistant, %{uuid: "a", timestamp: nil, message: %{"content" => content}}}
