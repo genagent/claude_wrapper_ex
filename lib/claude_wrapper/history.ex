@@ -388,7 +388,7 @@ defmodule ClaudeWrapper.History do
   end
 
   @typedoc "A record and the byte offset where it starts."
-  @type record :: %{offset: non_neg_integer(), entry: entry()}
+  @type chunk_entry :: %{offset: non_neg_integer(), entry: entry()}
 
   @doc """
   Read the records appended to a transcript since `position`.
@@ -432,7 +432,7 @@ defmodule ClaudeWrapper.History do
     * `:max_bytes` - read at most about this many bytes (default: no limit)
   """
   @spec read_chunk(Path.t(), Position.t(), keyword()) ::
-          {:ok, {:appended, [record()], Position.t()} | :truncated | :replaced}
+          {:ok, {:appended, [chunk_entry()], Position.t()} | :truncated | :replaced}
           | {:error, Error.t()}
   def read_chunk(path, %Position{} = position, opts \\ []),
     do: Follow.read_chunk(path, position, opts)
