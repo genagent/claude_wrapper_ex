@@ -16,6 +16,14 @@ defmodule ClaudeWrapper.History.Lines do
     Stream.resource(fn -> start(path, from, max) end, &next/1, &:file.close(&1.io))
   end
 
+  @doc false
+  # Start exactly at a byte offset, even inside a line. The caller owns
+  # the file and decides whether to discard the first fragment.
+  @spec stream_at(:file.io_device(), non_neg_integer()) :: Enumerable.t()
+  def stream_at(io, start) do
+    Stream.resource(fn -> reader(io, start, :infinity, false) end, &next/1, fn _ -> :ok end)
+  end
+
   defp max_line(:infinity), do: :infinity
   # Like the Rust crate, a limit of 0 reads as 1.
   defp max_line(bytes) when is_integer(bytes) and bytes >= 0, do: max(bytes, 1)
@@ -43,9 +51,12 @@ defmodule ClaudeWrapper.History.Lines do
 
     # The byte before `offset` ends a line, unless the offset is inside
     # one: then the rest of that line is passed over.
-    start = max(offset - 1, 0)
+    reader(io, max(offset - 1, 0), max, offset > 0)
+  end
+
+  defp reader(io, start, max, skip?) do
     {:ok, _} = :file.position(io, start)
-    %{io: io, buf: "", pos: start, max: max, skip?: offset > 0}
+    %{io: io, buf: "", pos: start, max: max, skip?: skip?}
   end
 
   defp offset(offset, _size) when is_integer(offset) and offset >= 0, do: offset
