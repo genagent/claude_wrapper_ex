@@ -4,7 +4,7 @@ defmodule ClaudeWrapper.History.Follow do
   # `ClaudeWrapper.History.read_from/2`, `read_chunk/3` and `follow/2`.
 
   alias ClaudeWrapper.History
-  alias ClaudeWrapper.History.Position
+  alias ClaudeWrapper.History.{Line, Lines, Position}
 
   @type chunk ::
           {:appended, [%{offset: non_neg_integer(), entry: History.entry()}], Position.t()}
@@ -25,50 +25,38 @@ defmodule ClaudeWrapper.History.Follow do
         true -> {:ok, continue(io, from, max_bytes)}
       end
     end)
+  rescue
+    error in ClaudeWrapper.Error -> {:error, error}
   end
 
-  # Start one byte early: that byte is the newline before a record, or else
-  # the position is inside a record and the rest of it is skipped.
+  # Use the raw line reader: :file.read_line/1 collapses CRLF to LF.
+  # Starting one byte early lets us discard a partial first record while
+  # still advancing the cursor past its newline, even at EOF.
   defp continue(io, from, max_bytes) do
-    {:ok, _} = :file.position(io, max(from.offset - 1, 0))
+    limit = if max_bytes, do: from.offset + max_bytes, else: :infinity
 
-    case skip_to_record(io, from.offset) do
-      {:ok, offset} ->
-        limit = if max_bytes, do: from.offset + max_bytes, else: :infinity
-        {records, offset} = read_records(io, offset, limit, [])
-        {:appended, records, Position.at(io, offset)}
+    {records, offset} =
+      io
+      |> Lines.stream_at(max(from.offset - 1, 0))
+      |> Enum.reduce_while({[], from.offset}, &step(&1, &2, limit))
 
-      :incomplete ->
-        {:appended, [], from}
+    {:appended, Enum.reverse(records), Position.at(io, offset)}
+  end
+
+  defp step(line, {acc, offset} = state, limit) do
+    next = line.offset + byte_size(line.bytes)
+
+    cond do
+      line.offset < offset -> {:cont, {acc, next}}
+      acc != [] and not within?(next, limit) -> {:halt, state}
+      true -> {:cont, {push(line, acc), next}}
     end
   end
 
-  defp skip_to_record(_io, 0), do: {:ok, 0}
-
-  defp skip_to_record(io, offset) do
-    case :file.read_line(io) do
-      {:ok, line} ->
-        if String.ends_with?(line, "\n"),
-          do: {:ok, offset - 1 + byte_size(line)},
-          else: :incomplete
-
-      _ ->
-        :incomplete
-    end
-  end
-
-  defp read_records(io, offset, limit, acc) do
-    with {:ok, line} <- :file.read_line(io),
-         true <- String.ends_with?(line, "\n"),
-         true <- acc == [] or within?(offset + byte_size(line), limit) do
-      next = offset + byte_size(line)
-
-      case History.parse_line(line) do
-        {:ok, entry} -> read_records(io, next, limit, [%{offset: offset, entry: entry} | acc])
-        :error -> read_records(io, next, limit, acc)
-      end
-    else
-      _ -> {Enum.reverse(acc), offset}
+  defp push(line, acc) do
+    case Line.entry(line) do
+      {:ok, entry} -> [%{offset: line.offset, entry: entry} | acc]
+      :error -> acc
     end
   end
 

@@ -142,6 +142,40 @@ defmodule ClaudeWrapper.HistoryFollowTest do
   end
 
   describe "read_chunk/3" do
+    test "counts both bytes of CRLF when limiting a chunk and resuming", %{path: path} do
+      first = String.replace_suffix(record("a"), "\n", "\r\n")
+      both = first <> record("b")
+      File.write!(path, both)
+      second = byte_size(first)
+
+      assert {[0], pos} = chunk(path, %Position{}, byte_size(both) - 1)
+      assert Position.offset(pos) == second
+      assert {[^second], done} = chunk(path, pos, 0)
+      assert {[0, ^second], ^done} = chunk(path, %Position{}, byte_size(both))
+      assert Position.offset(done) == byte_size(both)
+      assert {[], ^done} = appended(path, done)
+
+      File.write!(path, String.replace_suffix(record("c"), "\n", "\r"), [:append])
+      assert {[], ^done} = appended(path, done)
+      File.write!(path, "\n", [:append])
+      assert {["c"], final} = appended(path, done)
+      assert Position.offset(final) == File.stat!(path).size
+      assert {[], ^final} = appended(path, final)
+    end
+
+    test "counts CRLF in skipped records and malformed lines", %{path: path} do
+      first = String.replace_suffix(record("a"), "\n", "\r\n")
+      skipped = first <> "\r\ninvalid\r\n"
+      File.write!(path, skipped <> record("b"))
+      second = byte_size(skipped)
+
+      for start <- [1, byte_size(first) - 1, byte_size(first)] do
+        {:ok, pos} = Position.at_offset(path, start)
+        assert {[^second], done} = chunk(path, pos, 1)
+        assert Position.offset(done) == File.stat!(path).size
+      end
+    end
+
     test "a limited read continues after its last record", %{path: path} do
       File.write!(path, record("a") <> record("b") <> record("c"))
       len = byte_size(record("a"))
