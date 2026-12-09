@@ -39,7 +39,7 @@ cannot configure a supplied token through stdin.
 ```elixir
 def deps do
   [
-    {:claude_wrapper, "~> 0.22.0"}
+    {:claude_wrapper, "~> 0.23.0"}
   ]
 end
 ```
