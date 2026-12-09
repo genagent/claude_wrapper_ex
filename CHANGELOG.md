@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.23.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.22.0...v0.23.0) (2026-12-09)
+
+
+### Features
+
+* **history:** list session files without reading transcripts ([f48a60a](https://github.com/genagent/claude_wrapper_ex/commit/f48a60ac0becc8fec77e32dfa4c573ce67e50d6f)), closes [#377](https://github.com/genagent/claude_wrapper_ex/issues/377)
+
+
+### Bug Fixes
+
+* **history:** preserve byte offsets across CRLF transcript records ([6ef2ade](https://github.com/genagent/claude_wrapper_ex/commit/6ef2ade83465403f308d23929e22c3b15fd48294)), closes [#378](https://github.com/genagent/claude_wrapper_ex/issues/378)
+
 ## [0.22.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.21.0...v0.22.0) (2026-12-09)
 
 
