@@ -360,13 +360,23 @@ defmodule ClaudeWrapper.ObservedQueryTest do
   end
 
   test "whole-run timeout is not reset by continuing output", context do
-    script = emit(init()) <> "while :; do printf 'still working\\n'; sleep 0.02; done\n"
-    started = System.monotonic_time(:millisecond)
+    # An idle-only timeout would let this producer finish successfully.
+    # The whole-run deadline must fire even while lines keep arriving.
+    # Shutdown may then take the full interrupt grace period.
+    progress = ~S"""
+    i=0
+    while [ "$i" -lt 200 ]; do
+      printf '%s\n' '{"type":"system","subtype":"status","status":"compacting"}'
+      sleep 0.02
+      i=$((i + 1))
+    done
+    """
+
+    script = emit(init()) <> progress <> emit(result())
 
     assert {:error, %Error{kind: :timeout, reason: 1_000}} =
              execute(context, script, timeout: 1_000)
 
-    assert System.monotonic_time(:millisecond) - started < 3_000
     reference = context.reference
     assert_receive {^reference, %SessionObservation{}}
   end
