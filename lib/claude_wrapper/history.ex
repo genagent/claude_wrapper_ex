@@ -105,6 +105,23 @@ defmodule ClaudeWrapper.History do
   `assistant` get typed variants; `queue-operation`, `attachment`,
   `ai-title`, `last-prompt`, and future types land in `:other`.
 
+  ## Following a running session
+
+  `read_from/2` reads the records appended since a saved
+  `ClaudeWrapper.History.Position` and reports a transcript that was
+  truncated or replaced in between. `read_chunk/3` also limits the size of
+  a read and gives each record's byte offset; `Position.before_end/2`
+  starts near the end of a long transcript. `follow/2` wraps them in a
+  lazy stream that polls for new records. `find_session/2` gives a
+  session's path. Same semantics as the Rust crate's
+  `read_transcript_from` / `read_transcript_chunk` / `TranscriptPosition`.
+
+      {:ok, {path, _slug}} = ClaudeWrapper.History.find_session(root, id)
+
+      path
+      |> ClaudeWrapper.History.follow(from: :start, idle_timeout: 30_000)
+      |> Enum.each(&IO.inspect/1)
+
   ## Slug encoding
 
   Project directory names are filesystem-safe encodings of an absolute
@@ -132,7 +149,7 @@ defmodule ClaudeWrapper.History do
   """
 
   alias ClaudeWrapper.Error
-  alias ClaudeWrapper.History.{ProjectSummary, SessionLog, SessionSummary}
+  alias ClaudeWrapper.History.{Follow, Position, ProjectSummary, SessionLog, SessionSummary}
 
   @enforce_keys [:root]
   defstruct [:root]
@@ -352,6 +369,101 @@ defmodule ClaudeWrapper.History do
     candidate = Path.join([h.root, project.slug, session_id <> ".jsonl"])
     if File.regular?(candidate), do: {:ok, {candidate, project.slug}}
   end
+
+  @doc """
+  Parse one transcript line into a `t:entry/0`.
+
+  Returns `:error` for a blank line or one that is not a JSON object. A
+  byte that is not valid UTF-8 is replaced instead of losing the record.
+
+      iex> ClaudeWrapper.History.parse_line(~s({"type":"ai-title","aiTitle":"Hi"}))
+      {:ok, {:other, "ai-title", %{"type" => "ai-title", "aiTitle" => "Hi"}}}
+  """
+  @spec parse_line(String.t()) :: {:ok, entry()} | :error
+  def parse_line(line) when is_binary(line) do
+    case line |> String.replace_invalid() |> decode_line() do
+      {:ok, map} -> {:ok, parse_entry(map)}
+      :error -> :error
+    end
+  end
+
+  @typedoc "A record and the byte offset where it starts."
+  @type record :: %{offset: non_neg_integer(), entry: entry()}
+
+  @doc """
+  Read the records appended to a transcript since `position`.
+
+  Call it repeatedly, passing back the returned position, to follow a
+  running session. Each call reads only new bytes, and a last line that
+  Claude Code has not finished writing is left for the next call. A
+  complete line that is not JSON is skipped.
+
+  Returns `{:ok, {:appended, entries, next_position}}` (entries may be
+  empty), `{:ok, :truncated}` when the file is now shorter than
+  `position`, or `{:ok, :replaced}` when the bytes before `position` are
+  not the ones read earlier. After either, start again from
+  `%Position{}`. Returns `{:error, %ClaudeWrapper.Error{kind: :io}}` when
+  the file cannot be read.
+
+      {:ok, {:appended, entries, position}} =
+        ClaudeWrapper.History.read_from(path, %ClaudeWrapper.History.Position{})
+  """
+  @spec read_from(Path.t(), Position.t()) ::
+          {:ok, {:appended, [entry()], Position.t()} | :truncated | :replaced}
+          | {:error, Error.t()}
+  def read_from(path, %Position{} = position \\ %Position{}) do
+    case Follow.read_chunk(path, position, []) do
+      {:ok, {:appended, records, next}} -> {:ok, {:appended, Enum.map(records, & &1.entry), next}}
+      other -> other
+    end
+  end
+
+  @doc """
+  Like `read_from/2`, but gives each record with its byte offset and can
+  stop after about `:max_bytes`.
+
+  A record that would go past `:max_bytes` is left for the next read,
+  except that the first one is always returned. Repeat until no records
+  come back to reach the end. Pass a record's offset to
+  `Position.at_offset/2` to read from it again later.
+
+  ## Options
+
+    * `:max_bytes` - read at most about this many bytes (default: no limit)
+  """
+  @spec read_chunk(Path.t(), Position.t(), keyword()) ::
+          {:ok, {:appended, [record()], Position.t()} | :truncated | :replaced}
+          | {:error, Error.t()}
+  def read_chunk(path, %Position{} = position, opts \\ []),
+    do: Follow.read_chunk(path, position, opts)
+
+  @doc """
+  A lazy stream of the records Claude Code appends to a transcript.
+
+  Polls with `read_from/2`. The stream does not end on its own unless
+  `:idle_timeout` or `:until` is given. It raises
+  `ClaudeWrapper.Error` if the file cannot be read. To resume across
+  restarts, call `read_from/2` in your own loop and save the position.
+
+  ## Options
+
+    * `:from` - `:end` (default), `:start`, `{:before_end, bytes}`, or a
+      `ClaudeWrapper.History.Position`
+    * `:interval` - poll interval in ms (default `500`)
+    * `:idle_timeout` - end after this many ms without a new record
+      (default `:infinity`)
+    * `:until` - `fn entry -> boolean end`; end after the first entry for
+      which it returns true (that entry is included)
+    * `:on_reset` - when the file is truncated or replaced: `:restart`
+      (default; read it again from the start), `:emit` (also emit
+      `{:reset, :truncated | :replaced}`), or `:halt`
+
+      ClaudeWrapper.History.follow(path,
+        until: &match?({:assistant, %{message: %{"stop_reason" => "end_turn"}}}, &1)
+      )
+  """
+  @spec follow(Path.t(), keyword()) :: Enumerable.t()
+  def follow(path, opts \\ []), do: Follow.follow(path, opts)
 
   @doc """
   Derive Claude Code's project-directory slug for a filesystem path,

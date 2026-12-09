@@ -53,11 +53,11 @@ claudew s follow --until-turn-end -t      # watch another session's turn finish
 
 ## Findings
 
-- **Follow is reimplemented here.** `Claudew.Follow` keeps a byte offset,
-  holds back a partial last line, and notices truncation, but not a
-  same-length replacement. The planned `History` follow API (Rust parity:
-  `read_transcript_from` / `TranscriptPosition` / `TranscriptLines`) would
-  replace it.
+- **Follow now uses the library.** `claudew sessions follow` is a thin
+  wrapper over `ClaudeWrapper.History.follow/2` (Rust parity:
+  `read_transcript_from` / `TranscriptPosition`), which handles partial
+  lines and truncated or replaced files. `Claudew.Follow` only maps CLI
+  options and turns typed entries back into maps for rendering.
 - **Turn end is guessed** from `stop_reason`; the Rust `turn_end/1`
   accessor would replace that, and `content/1` would replace `Claudew.Render`'s
   block walking.

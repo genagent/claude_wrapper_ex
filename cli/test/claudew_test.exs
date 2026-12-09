@@ -195,14 +195,18 @@ defmodule ClaudewTest do
     end
   end
 
-  describe "Follow.read_new/2" do
-    test "leaves a partial line and reports truncation", %{tmp: tmp} do
-      path = Path.join(tmp, "t.jsonl")
-      File.write!(path, ~s({"a":1}\n{"b":))
-      assert {:ok, [%{"a" => 1}], 8} = Claudew.Follow.read_new(path, 0)
-      assert {:ok, [], 8} = Claudew.Follow.read_new(path, 8)
-      File.write!(path, "")
-      assert {:truncated, 0} = Claudew.Follow.read_new(path, 8)
+  describe "Follow" do
+    test "maps typed entries back to transcript maps" do
+      assert %{"type" => "user", "uuid" => "u", "gitBranch" => "main", "message" => %{}} =
+               Claudew.Follow.to_map(
+                 {:user, %{uuid: "u", git_branch: "main", message: %{}, cwd: nil}}
+               )
+
+      assert Claudew.Follow.to_map({:other, "ai-title", %{"type" => "ai-title"}}) ==
+               %{"type" => "ai-title"}
+
+      assert Claudew.Follow.turn_end?({:assistant, %{message: %{"stop_reason" => "end_turn"}}})
+      refute Claudew.Follow.turn_end?({:assistant, %{message: %{"stop_reason" => "tool_use"}}})
     end
   end
 end
