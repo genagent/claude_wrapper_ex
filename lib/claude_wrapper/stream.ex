@@ -58,6 +58,7 @@ defmodule ClaudeWrapper.Stream do
           | {:assistant, map()}
           | {:stream_event, map()}
           | {:user, map()}
+          | {:injection_result, Result.t()}
           | {:unsolicited_result, Result.t()}
           | {:system, String.t(), map()}
           | {:rate_limit, ClaudeWrapper.RateLimitObservation.t()}
