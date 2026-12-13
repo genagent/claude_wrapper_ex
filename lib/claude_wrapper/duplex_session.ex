@@ -40,6 +40,50 @@ defmodule ClaudeWrapper.DuplexSession do
 
       ClaudeWrapper.DuplexSession.stop(pid)
 
+  ## Priorities and context injection
+
+  Pass a keyword list in place of the timeout on `send/3` or `send_async/3`.
+  An idle session starts a normal turn for any priority. While busy, a
+  plain send still returns a `:turn_in_flight` error. With a priority,
+  the session writes the input immediately and Claude Code schedules it.
+
+    * `:later` lets the running turn finish, then starts a separate turn.
+    * `:now` asks the CLI to finish the running turn after the current
+      tool call returns. The original caller receives the actual result.
+      On Claude Code 2.1.346 this was a successful `%Result{result: ""}`
+      with `raw["subtype"] == "success"`. An empty success alone does
+      not prove that a turn was superseded.
+    * `:next` joins the active turn. Both send functions return `:ok`
+      on write, with no new ref, deadline or outcome. The model may
+      treat this as information accompanying a tool result.
+
+  ```elixir
+  {:ok, first} = ClaudeWrapper.DuplexSession.send_async(pid, "Check the build")
+  :ok = ClaudeWrapper.DuplexSession.inject(pid, "The build uses OTP 28")
+  {:ok, second} = ClaudeWrapper.DuplexSession.send_async(pid, "Summarize", priority: :later)
+  ```
+
+  The session reserves one follow-up turn. Until it becomes active,
+  another `:now` or `:later` returns `:turn_in_flight` because the ordering
+  of multiple queued inputs is unverified. Deadlines include queue time.
+  If a queued turn times out or loses its monitored caller, the session
+  waits for the active result before interrupting that queued input.
+  `cancel/2` targets only the active ref.
+
+  `inject/3` adds context without starting a turn. While busy it uses
+  `:next` by default. While idle it writes `shouldQuery: false`. The
+  CLI acknowledges this with an empty, zero-turn result. Both subscriber
+  modes receive `{:injection_result, result}`, distinct from a turn
+  result. Its tag is `nil`, as are the idle init and echo frames preceding
+  it, even if another send has already been accepted. Unmarked
+  acknowledgements are matched in input order.
+
+  The lowest **verified** Claude Code version for these fields is
+  2.1.346. Older versions may work. When the session has learned an
+  older version from initialization, requests using these fields return
+  `{:error, {:unsupported_cli_version, version, "2.1.346"}}` before writing.
+  Pass `force: true` to bypass the check. Unknown versions are allowed.
+
   ## Permission callback
 
   The optional `:on_permission` callback runs synchronously inside the
@@ -119,6 +163,8 @@ defmodule ClaudeWrapper.DuplexSession do
     * `{:user, msg}` -- a user message (e.g. tool results, replays)
     * `{:result, %ClaudeWrapper.Result{}}` -- the parsed turn boundary of a
       `send/3`
+    * `{:injection_result, %ClaudeWrapper.Result{}}` -- acknowledgement
+      of idle context from `inject/3`
     * `{:unsolicited_result, %ClaudeWrapper.Result{}}` -- a result that
       belongs to no pending `send/3`: a turn the CLI started on its own
       (after a background task finished) or a result for another prompt
@@ -163,18 +209,21 @@ defmodule ClaudeWrapper.DuplexSession do
   A synchronous `send/3` also gets a fresh reference visible on its events.
   The terminal `{:result, result}` includes the original map in `result.raw`.
 
-  Attribution starts when the session writes the prompt and includes its
-  matching result. Neither `interrupt/2` nor `cancel/2` ends this interval
-  early. The session waits for that result before accepting another prompt.
+  Attribution starts when the session writes an idle prompt or processes
+  the preceding result for a queued prompt. It includes the matching
+  result. Busy injections share the active ref, including their echoes.
+  Neither `interrupt/2` nor `cancel/2` ends this interval early. The session
+  waits for that result before switching refs.
   If a timeout or caller exit causes the session to abandon the turn, its
   remaining events carry `nil`, including the result.
 
   Idle events, transport termination and unsolicited results carry `nil`.
   A frame with `user_message_uuid` or `user_message_uuids` that excludes
-  the current prompt also carries `nil`. The CLI does not identify every
-  frame. An unmarked frame processed after the next prompt is written
-  cannot be distinguished from that prompt's own output and receives the
-  new reference. An unmarked result also completes the current turn.
+  the current prompt and its joined inputs also carries `nil`. The CLI
+  does not identify every frame. An unmarked frame processed after the
+  next turn becomes active cannot be distinguished from its own output
+  and receives the new reference. An unmarked result completes the
+  current turn unless it acknowledges an idle injection.
 
   ## Health and liveness
 
@@ -201,6 +250,20 @@ defmodule ClaudeWrapper.DuplexSession do
 
   alias ClaudeWrapper.{Command, Config, Error, Query, RateLimitObservation, Result, Telemetry}
   alias ClaudeWrapper.DuplexSession.{Adapter, TransportTerminal}
+
+  @input_options_min_version "2.1.346"
+  @typedoc "Options accepted in place of a positional timeout by `send/3` and `send_async/3`."
+  @type input_option ::
+          {:priority, :now | :next | :later} | {:timeout, timeout()} | {:force, boolean()}
+  @typep version_error :: {:unsupported_cli_version, String.t(), String.t()}
+  @typep turn_target :: {GenServer.from() | {:async, pid()}, reference()} | {:abandoned, nil}
+  @typep queued_turn :: %{
+           pending_turn: turn_target(),
+           turn_uuid: String.t(),
+           turn_timer: reference() | nil,
+           turn_monitor: reference() | nil,
+           turn_span: {integer(), map()}
+         }
 
   @default_stderr_capture_bytes 16 * 1024
   @default_max_line_bytes 1_048_576
@@ -300,10 +363,11 @@ defmodule ClaudeWrapper.DuplexSession do
           config: Config.t(),
           session_id: String.t() | nil,
           buffer: binary(),
-          pending_turn:
-            {GenServer.from() | {:async, pid()}, reference()}
-            | {:abandoned, nil}
-            | nil,
+          pending_turn: turn_target() | nil,
+          queued_turn: queued_turn() | nil,
+          cli_version: String.t() | nil,
+          idle_inputs: [String.t()],
+          joined_inputs: [String.t()],
           turn_uuid: String.t() | nil,
           turn_timer: reference() | nil,
           turn_monitor: reference() | nil,
@@ -346,6 +410,10 @@ defmodule ClaudeWrapper.DuplexSession do
     :session_monotonic,
     :cost_baseline,
     buffer: <<>>,
+    queued_turn: nil,
+    cli_version: nil,
+    idle_inputs: [],
+    joined_inputs: [],
     pending_turn: nil,
     turn_uuid: nil,
     turn_timer: nil,
@@ -461,10 +529,13 @@ defmodule ClaudeWrapper.DuplexSession do
   defp reject_runner_options(_config), do: :ok
 
   @doc """
-  Send a user prompt. Blocks until the turn's `result` event arrives.
+  Send a user prompt and wait for its result. Pass a timeout or a
+  keyword list with `:timeout`, `:priority` and `:force`. A busy `:next`
+  returns `:ok` immediately. See the module documentation for priorities
+  and the CLI version check.
 
   The prompt is sent with a `uuid`, and the call completes only on a
-  `result` whose `user_message_uuid(s)` contains it, so a result from a
+  `result` whose `user_message_uuid(s)` includes it or a joined input, so a result from a
   turn the CLI starts on its own (after a background task) or for another
   prompt is not returned here; subscribers get it as
   `{:unsolicited_result, _}` (#321). A result without those fields, from
@@ -472,23 +543,39 @@ defmodule ClaudeWrapper.DuplexSession do
 
   Returns `{:ok, %Result{}}` on success, `{:error,
   %ClaudeWrapper.Error{kind: :turn_in_flight}}` if another turn is
-  already running, or `{:error, %ClaudeWrapper.Error{}}` on failure.
+  already running without an explicit priority, or an error on failure.
 
   The default `timeout` is 120 seconds because the entire turn duration
   must complete within it (cold start + model latency + tool calls). The
   session enforces it (#323): when it passes, the call returns
   `{:error, %ClaudeWrapper.Error{kind: :timeout}}`, the session interrupts
   the turn, and it accepts the next prompt once the interrupted turn's
-  result has arrived (until then `send/3` returns `:turn_in_flight`).
+  result has arrived (until then a plain send returns `:turn_in_flight`).
   `:infinity` sets no deadline. With `cancel_on_caller_exit: true` on
   `start_link/1`, a caller that exits mid-turn (including a
   `ClaudeWrapper.Stream` halted early) also gets its turn interrupted.
   `send_async/3` is the non-blocking form.
   """
-  @spec send(GenServer.server(), String.t(), timeout()) ::
-          {:ok, Result.t()} | {:error, term()}
-  def send(server, prompt, timeout \\ 120_000) when is_binary(prompt) do
-    GenServer.call(server, {:send, prompt, timeout}, call_timeout(timeout))
+  @spec send(GenServer.server(), String.t(), timeout() | [input_option()]) ::
+          :ok | {:ok, Result.t()} | {:error, Error.t() | version_error()}
+  def send(server, prompt, options \\ 120_000) when is_binary(prompt) do
+    opts = input_options(options, 120_000)
+    GenServer.call(server, {:send, prompt, opts}, call_timeout(opts[:timeout]))
+  end
+
+  defp input_options(timeout, default) when not is_list(timeout),
+    do: input_options([timeout: timeout], default)
+
+  defp input_options(opts, default) do
+    opts = Keyword.validate!(opts, timeout: default, priority: nil, force: false)
+    timeout = opts[:timeout]
+
+    unless opts[:priority] in [nil, :now, :next, :later] and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+      raise ArgumentError, "invalid duplex priority or timeout"
+    end
+
+    opts
   end
 
   # The session enforces the turn deadline and replies first; the call's own
@@ -497,16 +584,39 @@ defmodule ClaudeWrapper.DuplexSession do
   defp call_timeout(ms) when is_integer(ms) and ms >= 0, do: ms + 5_000
 
   @doc """
-  Start a turn without blocking (#323). Returns `{:ok, ref}`; the outcome
+  Start a turn without blocking (#323). Accepts the same priorities and
+  version override as `send/3`. Busy `:next` returns `:ok` without a new
+  turn. Otherwise returns `{:ok, ref}`; the outcome
   arrives as `{:duplex_turn, ref, {:ok, %Result{}} | {:error, %Error{}}}`
   in the calling process. `timeout` (default `:infinity`) is enforced as in
   `send/3`. Errors that prevent the turn from starting (`:turn_in_flight`,
   `:duplex_closed`) are returned directly. `cancel/2` interrupts the turn.
   """
-  @spec send_async(GenServer.server(), String.t(), timeout()) ::
-          {:ok, reference()} | {:error, Error.t()}
-  def send_async(server, prompt, timeout \\ :infinity) when is_binary(prompt) do
-    GenServer.call(server, {:send_async, prompt, self(), timeout})
+  @spec send_async(GenServer.server(), String.t(), timeout() | [input_option()]) ::
+          :ok | {:ok, reference()} | {:error, Error.t() | version_error()}
+  def send_async(server, prompt, options \\ :infinity) when is_binary(prompt) do
+    opts = input_options(options, :infinity)
+    GenServer.call(server, {:send_async, prompt, self(), opts})
+  end
+
+  @doc """
+  Add text without requesting another turn. Returns `:ok` on write.
+
+  While busy this sends `priority: "next"` and joins the active turn.
+  Use `should_query: false` to send `shouldQuery: false` even while busy.
+  While idle it always sends `shouldQuery: false`. Subscribers receive the
+  zero-turn acknowledgement as `{:injection_result, result}` with a nil
+  turn tag. See the module documentation for the version check and `:force`.
+  """
+  @spec inject(GenServer.server(), String.t(), force: boolean(), should_query: false) ::
+          :ok | {:error, Error.t() | version_error()}
+  def inject(server, text, opts \\ []) when is_binary(text) do
+    opts = Keyword.validate!(opts, [:force, :should_query])
+
+    if Keyword.has_key?(opts, :should_query) and opts[:should_query] != false,
+      do: raise(ArgumentError, "inject only accepts should_query: false")
+
+    GenServer.call(server, {:inject, text, opts})
   end
 
   @doc """
@@ -1150,31 +1260,21 @@ defmodule ClaudeWrapper.DuplexSession do
   end
 
   @impl true
-  def handle_call({:send, prompt, timeout}, {caller, _} = from, %{pending_turn: nil} = state)
-      when not is_nil(state.port) do
-    case start_turn(prompt, {from, make_ref()}, caller, timeout, state) do
-      {:ok, state} -> {:noreply, state}
-      {:error, error} -> {:reply, {:error, error}, state}
-    end
-  end
-
-  def handle_call({:send_async, prompt, caller, timeout}, _from, %{pending_turn: nil} = state)
-      when not is_nil(state.port) do
-    ref = make_ref()
-
-    case start_turn(prompt, {{:async, caller}, ref}, caller, timeout, state) do
-      {:ok, state} -> {:reply, {:ok, ref}, state}
-      {:error, error} -> {:reply, {:error, error}, state}
-    end
-  end
-
-  def handle_call(request, _from, %{pending_turn: nil, port: nil} = state)
-      when elem(request, 0) in [:send, :send_async] do
+  def handle_call(request, _from, %{port: nil} = state)
+      when elem(request, 0) in [:send, :send_async, :inject] do
     {:reply, {:error, Error.new(:duplex_closed)}, state}
   end
 
-  def handle_call(request, _from, state) when elem(request, 0) in [:send, :send_async] do
-    {:reply, {:error, Error.new(:turn_in_flight)}, state}
+  def handle_call({:send, prompt, opts}, from, state) do
+    accept_input(prompt, from, opts, state)
+  end
+
+  def handle_call({:send_async, prompt, caller, opts}, _from, state) do
+    accept_input(prompt, {:async, caller}, opts, state)
+  end
+
+  def handle_call({:inject, text, opts}, _from, state) do
+    accept_input(text, :inject, opts, state)
   end
 
   def handle_call({:cancel, ref}, _from, %{pending_turn: {{:async, _caller}, ref}} = state) do
@@ -1375,12 +1475,25 @@ defmodule ClaudeWrapper.DuplexSession do
     {:noreply, abandon_turn(%{state | turn_timer: nil})}
   end
 
+  def handle_info({:turn_timeout, uuid, ms}, %{queued_turn: %{turn_uuid: uuid} = queued} = state) do
+    reply_turn(queued.pending_turn, {:error, Error.timeout(ms)})
+    {:noreply, abandon_queued(state)}
+  end
+
   def handle_info({:turn_timeout, _uuid, _ms}, state), do: {:noreply, state}
 
   # cancel_on_caller_exit: the process that sent the turn exited.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{turn_monitor: ref} = state)
       when not is_nil(ref) do
     {:noreply, abandon_turn(%{state | turn_monitor: nil})}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, _pid, _reason},
+        %{queued_turn: %{turn_monitor: ref}} = state
+      )
+      when is_reference(ref) do
+    {:noreply, abandon_queued(state)}
   end
 
   def handle_info({:mcp_reply, pid, response}, state) do
@@ -1661,20 +1774,31 @@ defmodule ClaudeWrapper.DuplexSession do
     end
   end
 
-  # system/init carries the session_id we'll need for resume in later PRs.
-  defp dispatch(%{"type" => "system", "subtype" => "init", "session_id" => sid} = msg, state) do
-    broadcast(state, {:system_init, sid}, msg)
-    %{state | session_id: sid}
+  defp dispatch(%{"type" => "system", "subtype" => "init"} = msg, state) do
+    state = remember_version(state, msg["claude_code_version"] || msg["version"])
+
+    if Map.has_key?(msg, "session_id") do
+      broadcast(state, {:system_init, msg["session_id"]}, msg)
+      %{state | session_id: msg["session_id"]}
+    else
+      broadcast(state, {:system, "init", msg}, msg)
+      state
+    end
   end
 
-  # Turn boundary: reply to the waiting caller with a parsed Result.
-  defp dispatch(%{"type" => "result"} = msg, %{pending_turn: {_, _}} = state) do
-    if correlated?(msg, state.turn_uuid),
-      do: complete_turn(msg, state),
-      else: unsolicited_result(msg, state)
-  end
+  defp dispatch(%{"type" => "result"} = msg, state) do
+    cond do
+      injection_ack?(msg, state.idle_inputs) ->
+        broadcast(state, {:injection_result, Result.from_json(msg)})
+        %{state | idle_inputs: tl(state.idle_inputs)}
 
-  defp dispatch(%{"type" => "result"} = msg, state), do: unsolicited_result(msg, state)
+      state.pending_turn != nil and correlated?(msg, state) ->
+        complete_turn(msg, state)
+
+      true ->
+        unsolicited_result(msg, state)
+    end
+  end
 
   defp dispatch(%{"type" => "assistant"} = msg, state) do
     broadcast(state, {:assistant, msg}, msg)
@@ -1746,9 +1870,11 @@ defmodule ClaudeWrapper.DuplexSession do
       | pending_turn: nil,
         turn_uuid: nil,
         turn_span: nil,
+        joined_inputs: [],
         deferred_permissions: MapSet.new(),
         permission_requests: %{}
     }
+    |> promote_queued()
   end
 
   # A result for another prompt, or for a turn the CLI started on its own
@@ -1766,45 +1892,137 @@ defmodule ClaudeWrapper.DuplexSession do
   defp advance_cost_baseline(state, %Result{cost_usd: nil}), do: state
   defp advance_cost_baseline(state, %Result{} = result), do: %{state | cost_baseline: result}
 
-  # Claude Code 2.1.312 echoes the prompt's uuid on its result. A result
-  # without the field (an older CLI) is taken as the pending turn's.
-  defp correlated?(msg, uuid) do
-    case msg do
-      %{"user_message_uuids" => uuids} when is_list(uuids) -> uuid in uuids
-      %{"user_message_uuid" => echoed} when is_binary(echoed) -> echoed == uuid
-      _ -> true
+  defp remember_version(state, version) when is_binary(version) do
+    case Version.parse(version) do
+      {:ok, _} -> %{state | cli_version: version}
+      :error -> state
     end
   end
 
-  defp start_turn(prompt, pending_turn, caller, timeout, state) do
-    # The uuid comes back on this prompt's result as user_message_uuid(s),
-    # which is how the turn is matched to its result (#321).
+  defp remember_version(state, _), do: state
+
+  defp injection_ack?(%{"num_turns" => 0, "result" => ""} = msg, [uuid | _]) do
+    case prompt_ids(msg) do
+      ids when ids in [nil, []] -> true
+      ids -> uuid in ids
+    end
+  end
+
+  defp injection_ack?(_, _), do: false
+
+  defp prompt_ids(%{"user_message_uuids" => ids}) when is_list(ids), do: ids
+  defp prompt_ids(%{"user_message_uuid" => id}) when is_binary(id), do: [id]
+  defp prompt_ids(_), do: nil
+
+  defp correlated?(msg, state) do
+    case prompt_ids(msg) do
+      nil -> true
+      ids -> Enum.any?(ids, &(&1 == state.turn_uuid or &1 in state.joined_inputs))
+    end
+  end
+
+  defp unsupported_input?(target, opts, version) do
+    (target == :inject or opts[:priority] != nil) and opts[:force] != true and
+      version != nil and Version.compare(version, @input_options_min_version) == :lt
+  end
+
+  defp accept_input(text, target, opts, state) do
+    version = state.cli_version
+    priority = opts[:priority]
+
+    cond do
+      unsupported_input?(target, opts, version) ->
+        {:reply, {:error, {:unsupported_cli_version, version, @input_options_min_version}}, state}
+
+      target == :inject or (priority == :next and state.pending_turn != nil) ->
+        inject_input(text, opts, state)
+
+      state.pending_turn != nil and (priority == nil or state.queued_turn != nil) ->
+        {:reply, {:error, Error.new(:turn_in_flight)}, state}
+
+      true ->
+        start_turn(text, target, opts, state)
+    end
+  end
+
+  defp inject_input(text, opts, state) do
+    idle = is_nil(state.pending_turn)
+
+    fields =
+      if idle or opts[:should_query] == false,
+        do: %{shouldQuery: false},
+        else: %{priority: "next"}
+
+    case write_input(text, fields, state) do
+      {:ok, uuid} when idle ->
+        {:reply, :ok, %{state | idle_inputs: state.idle_inputs ++ [uuid]}}
+
+      {:ok, uuid} ->
+        {:reply, :ok, %{state | joined_inputs: [uuid | state.joined_inputs]}}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  defp start_turn(text, target, opts, state) do
+    fields = if opts[:priority], do: %{priority: Atom.to_string(opts[:priority])}, else: %{}
+
+    case write_input(text, fields, state) do
+      {:ok, uuid} ->
+        ref = make_ref()
+
+        turn = %{
+          pending_turn: {target, ref},
+          turn_uuid: uuid,
+          turn_span:
+            Telemetry.duplex_turn_start(%{command: :duplex_turn, session_id: state.session_id}),
+          turn_timer: turn_timer(uuid, opts[:timeout]),
+          turn_monitor: if(state.cancel_on_caller_exit, do: Process.monitor(turn_caller(target)))
+        }
+
+        state =
+          if state.pending_turn, do: %{state | queued_turn: turn}, else: Map.merge(state, turn)
+
+        if match?({:async, _}, target), do: {:reply, {:ok, ref}, state}, else: {:noreply, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  defp turn_caller({:async, caller}), do: caller
+  defp turn_caller({caller, _}), do: caller
+
+  defp write_input(text, fields, state) do
     uuid = uuid4()
 
     msg = %{
       type: "user",
       uuid: uuid,
-      message: %{role: "user", content: prompt},
+      message: %{role: "user", content: text},
       parent_tool_use_id: nil
     }
 
-    case state.adapter.command(state.port, [Jason.encode!(msg), ?\n]) do
-      :ok ->
-        span = Telemetry.duplex_turn_start(%{command: :duplex_turn, session_id: state.session_id})
-
-        {:ok,
-         %{
-           state
-           | pending_turn: pending_turn,
-             turn_uuid: uuid,
-             turn_span: span,
-             turn_timer: turn_timer(uuid, timeout),
-             turn_monitor: if(state.cancel_on_caller_exit, do: Process.monitor(caller))
-         }}
-
-      {:error, reason} ->
-        {:error, Error.new(:terminated, reason: {:transport_write, reason})}
+    case state.adapter.command(state.port, [Jason.encode!(Map.merge(msg, fields)), ?\n]) do
+      :ok -> {:ok, uuid}
+      {:error, reason} -> {:error, Error.new(:terminated, reason: {:transport_write, reason})}
     end
+  end
+
+  # The CLI already has this input. Interrupting before its predecessor's
+  # result would stop the wrong turn.
+  defp abandon_queued(state) do
+    queued = clear_turn_guards(state.queued_turn)
+    %{state | queued_turn: %{queued | pending_turn: {:abandoned, nil}}}
+  end
+
+  defp promote_queued(%{queued_turn: nil} = state), do: state
+
+  defp promote_queued(%{queued_turn: queued} = state) do
+    state = Map.merge(%{state | queued_turn: nil}, queued)
+    if queued.pending_turn == {:abandoned, nil}, do: write_interrupt(state)
+    state
   end
 
   defp turn_timer(_uuid, :infinity), do: nil
@@ -1931,11 +2149,25 @@ defmodule ClaudeWrapper.DuplexSession do
     end)
   end
 
-  defp frame_ref(%{pending_turn: {_, ref}, turn_uuid: uuid}, msg) when not is_nil(msg) do
-    if correlated?(msg, uuid), do: ref
+  # Idle injections produce init and echo frames before their acknowledgement,
+  # even when the host has already written the next prompt.
+  defp frame_ref(%{idle_inputs: [_ | _]}, %{"type" => "system", "subtype" => "init"}), do: nil
+
+  defp frame_ref(%{pending_turn: {_, ref}} = state, msg) when not is_nil(msg) do
+    if correlated?(msg, state) and not foreign_echo?(msg, state), do: ref
   end
 
   defp frame_ref(_state, _msg), do: nil
+
+  defp foreign_echo?(%{"type" => "user", "uuid" => id} = msg, state) do
+    echo =
+      msg["isReplay"] == true or
+        match?(%{"content" => text} when is_binary(text), msg["message"])
+
+    id in state.idle_inputs or (echo and id != state.turn_uuid and id not in state.joined_inputs)
+  end
+
+  defp foreign_echo?(_, _), do: false
 
   defp drop_subscriber(state, pid) do
     case Map.pop(state.subscribers, pid) do
@@ -1957,10 +2189,15 @@ defmodule ClaudeWrapper.DuplexSession do
   defp fail_pending_turn(%{pending_turn: nil} = state, _reason), do: state
 
   defp fail_pending_turn(state, reason) do
-    reply_turn(state.pending_turn, {:error, fail_reason_to_error(reason)})
-    Telemetry.duplex_turn_exception(state.turn_span, reason)
-    state = clear_turn_guards(state)
-    %{state | pending_turn: nil, turn_uuid: nil, turn_span: nil}
+    state = fail_turn(state, reason)
+    if state.queued_turn, do: fail_turn(state.queued_turn, reason)
+    %{state | pending_turn: nil, turn_uuid: nil, turn_span: nil, queued_turn: nil}
+  end
+
+  defp fail_turn(turn, reason) do
+    reply_turn(turn.pending_turn, {:error, fail_reason_to_error(reason)})
+    Telemetry.duplex_turn_exception(turn.turn_span, reason)
+    clear_turn_guards(turn)
   end
 
   defp fail_pending_control(%{pending_control: pending} = state, _reason)
@@ -1992,6 +2229,12 @@ defmodule ClaudeWrapper.DuplexSession do
   defp control_reply(other), do: {:error, control_failed(other)}
 
   defp settle_initialize(state, result) do
+    state =
+      case result do
+        {:ok, %{"claude_code_version" => version}} -> remember_version(state, version)
+        _ -> state
+      end
+
     Enum.each(state.initialize_waiters, &GenServer.reply(&1, result))
     %{state | initialize: result, initialize_waiters: []}
   end

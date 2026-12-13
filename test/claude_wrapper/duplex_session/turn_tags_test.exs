@@ -137,7 +137,9 @@ defmodule ClaudeWrapper.DuplexSession.TurnTagsTest do
     Test.stub(ctx.stub, frames ++ [Test.result()])
     # Split send_async's GenServer.call so even the outcome arrives before
     # we read the reply. Leave both turns' events queued in the mailbox.
-    request = :gen_server.send_request(ctx.session, {:send_async, "new", self(), :infinity})
+    request =
+      :gen_server.send_request(ctx.session, {:send_async, "new", self(), [timeout: :infinity]})
+
     assert_receive {:duplex_turn, outcome_ref, {:ok, result}}, 1000
     assert {:reply, {:ok, ref}} = :gen_server.wait_response(request, 1000)
     assert ref == outcome_ref
