@@ -110,7 +110,7 @@ defmodule ClaudeWrapper.DuplexSession do
 
   ## Subscriber events
 
-  Subscribers receive plain messages of the form `{:claude, event}`:
+  By default, subscribers receive plain messages of the form `{:claude, event}`:
 
     * `{:system_init, session_id}` -- the CLI's init event
     * `{:assistant, msg}` -- a full assistant turn (`SDKAssistantMessage`)
@@ -148,6 +148,27 @@ defmodule ClaudeWrapper.DuplexSession do
   > subscriber simply accumulates messages in its own mailbox. Apply
   > back-pressure at the subscriber (drain promptly, or unsubscribe)
   > if that is a concern.
+
+  ## Turn-tagged subscriptions
+
+  With `subscribe(pid, tag_turns: true)`, each event above arrives as
+  `{:claude, ref, event}`. Match on the reference returned by `send_async/3`
+  to select a turn's events, even if several turns are already queued.
+  A synchronous `send/3` also gets a fresh reference visible on its events.
+  The terminal `{:result, result}` includes the original map in `result.raw`.
+
+  Attribution starts when the session writes the prompt and includes its
+  matching result. Neither `interrupt/2` nor `cancel/2` ends this interval
+  early. The session waits for that result before accepting another prompt.
+  If a timeout or caller exit causes the session to abandon the turn, its
+  remaining events carry `nil`, including the result.
+
+  Idle events, transport termination and unsolicited results carry `nil`.
+  A frame with `user_message_uuid` or `user_message_uuids` that excludes
+  the current prompt also carries `nil`. The CLI does not identify every
+  frame. An unmarked frame processed after the next prompt is written
+  cannot be distinguished from that prompt's own output and receives the
+  new reference. An unmarked result also completes the current turn.
 
   ## Health and liveness
 
@@ -273,13 +294,16 @@ defmodule ClaudeWrapper.DuplexSession do
           config: Config.t(),
           session_id: String.t() | nil,
           buffer: binary(),
-          pending_turn: {GenServer.from(), [map()]} | nil,
+          pending_turn:
+            {GenServer.from() | {:async, pid()}, reference()}
+            | {:abandoned, nil}
+            | nil,
           turn_uuid: String.t() | nil,
           turn_timer: reference() | nil,
           turn_monitor: reference() | nil,
           cancel_on_caller_exit: boolean(),
           pending_control: %{String.t() => GenServer.from()},
-          subscribers: %{pid() => reference()},
+          subscribers: %{pid() => {reference(), boolean()}},
           on_permission: permission_handler(),
           on_control_request: control_handler(),
           exit_status: exit_status(),
@@ -504,7 +528,19 @@ defmodule ClaudeWrapper.DuplexSession do
   Subscribing the same process twice is a no-op.
   """
   @spec subscribe(GenServer.server()) :: :ok
-  def subscribe(server), do: GenServer.call(server, {:subscribe, self()})
+  def subscribe(server), do: subscribe(server, [])
+
+  @doc """
+  Subscribe the calling process, optionally tagging events with turn references.
+
+  Set `:tag_turns` to `true` for `{:claude, ref_or_nil, event}` messages.
+  See the module documentation for attribution around interrupts. The
+  first subscription stays in effect until `unsubscribe/1`.
+  """
+  @spec subscribe(GenServer.server(), tag_turns: boolean()) :: :ok
+  def subscribe(server, opts) do
+    GenServer.call(server, {:subscribe, self(), Keyword.get(opts, :tag_turns, false)})
+  end
 
   @doc """
   Stop sending events to the calling process. Idempotent.
@@ -1092,7 +1128,7 @@ defmodule ClaudeWrapper.DuplexSession do
   @impl true
   def handle_call({:send, prompt, timeout}, {caller, _} = from, %{pending_turn: nil} = state)
       when not is_nil(state.port) do
-    case start_turn(prompt, from, caller, timeout, state) do
+    case start_turn(prompt, {from, make_ref()}, caller, timeout, state) do
       {:ok, state} -> {:noreply, state}
       {:error, error} -> {:reply, {:error, error}, state}
     end
@@ -1102,7 +1138,7 @@ defmodule ClaudeWrapper.DuplexSession do
       when not is_nil(state.port) do
     ref = make_ref()
 
-    case start_turn(prompt, {:async, caller, ref}, caller, timeout, state) do
+    case start_turn(prompt, {{:async, caller}, ref}, caller, timeout, state) do
       {:ok, state} -> {:reply, {:ok, ref}, state}
       {:error, error} -> {:reply, {:error, error}, state}
     end
@@ -1117,7 +1153,7 @@ defmodule ClaudeWrapper.DuplexSession do
     {:reply, {:error, Error.new(:turn_in_flight)}, state}
   end
 
-  def handle_call({:cancel, ref}, _from, %{pending_turn: {{:async, _caller, ref}, _}} = state) do
+  def handle_call({:cancel, ref}, _from, %{pending_turn: {{:async, _caller}, ref}} = state) do
     write_interrupt(state)
     {:reply, :ok, state}
   end
@@ -1139,13 +1175,13 @@ defmodule ClaudeWrapper.DuplexSession do
     {:reply, :ok, %{state | exit_waiters: Map.put(state.exit_waiters, ref, pid)}}
   end
 
-  def handle_call({:subscribe, pid}, _from, state) do
+  def handle_call({:subscribe, pid, tag_turns}, _from, state) do
     state =
       if Map.has_key?(state.subscribers, pid) do
         state
       else
         ref = Process.monitor(pid)
-        %{state | subscribers: Map.put(state.subscribers, pid, ref)}
+        %{state | subscribers: Map.put(state.subscribers, pid, {ref, tag_turns})}
       end
 
     {:reply, :ok, state}
@@ -1309,7 +1345,7 @@ defmodule ClaudeWrapper.DuplexSession do
   # The send/3 deadline passed: answer the caller and interrupt the turn.
   def handle_info({:turn_timeout, uuid, ms}, %{turn_uuid: uuid, pending_turn: {from, _}} = state)
       when from != :abandoned do
-    reply_turn(from, {:error, Error.timeout(ms)})
+    reply_turn(state.pending_turn, {:error, Error.timeout(ms)})
     {:noreply, abandon_turn(%{state | turn_timer: nil})}
   end
 
@@ -1344,7 +1380,7 @@ defmodule ClaudeWrapper.DuplexSession do
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     case Map.get(state.subscribers, pid) do
-      ^ref -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
+      {^ref, _} -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
       _ -> {:noreply, state}
     end
   end
@@ -1566,8 +1602,8 @@ defmodule ClaudeWrapper.DuplexSession do
   end
 
   # The CLI withdrew a request it sent. A late answer becomes a no-op.
-  defp dispatch(%{"type" => "control_cancel_request", "request_id" => id}, state) do
-    broadcast(state, {:control_cancel, id})
+  defp dispatch(%{"type" => "control_cancel_request", "request_id" => id} = msg, state) do
+    broadcast(state, {:control_cancel, id}, msg)
 
     %{
       state
@@ -1600,32 +1636,32 @@ defmodule ClaudeWrapper.DuplexSession do
   end
 
   # system/init carries the session_id we'll need for resume in later PRs.
-  defp dispatch(%{"type" => "system", "subtype" => "init", "session_id" => sid}, state) do
-    broadcast(state, {:system_init, sid})
+  defp dispatch(%{"type" => "system", "subtype" => "init", "session_id" => sid} = msg, state) do
+    broadcast(state, {:system_init, sid}, msg)
     %{state | session_id: sid}
   end
 
   # Turn boundary: reply to the waiting caller with a parsed Result.
-  defp dispatch(%{"type" => "result"} = msg, %{pending_turn: {from, _events}} = state) do
+  defp dispatch(%{"type" => "result"} = msg, %{pending_turn: {_, _}} = state) do
     if correlated?(msg, state.turn_uuid),
-      do: complete_turn(msg, from, state),
+      do: complete_turn(msg, state),
       else: unsolicited_result(msg, state)
   end
 
   defp dispatch(%{"type" => "result"} = msg, state), do: unsolicited_result(msg, state)
 
   defp dispatch(%{"type" => "assistant"} = msg, state) do
-    broadcast(state, {:assistant, msg})
+    broadcast(state, {:assistant, msg}, msg)
     state
   end
 
   defp dispatch(%{"type" => "stream_event"} = msg, state) do
-    broadcast(state, {:stream_event, msg})
+    broadcast(state, {:stream_event, msg}, msg)
     state
   end
 
   defp dispatch(%{"type" => "user"} = msg, state) do
-    broadcast(state, {:user, msg})
+    broadcast(state, {:user, msg}, msg)
     state
   end
 
@@ -1634,7 +1670,7 @@ defmodule ClaudeWrapper.DuplexSession do
   # rate-limit events parsed the same way as on the one-shot paths, and any
   # other type unparsed.
   defp dispatch(%{"type" => "system", "subtype" => subtype} = msg, state) do
-    broadcast(state, {:system, subtype, msg})
+    broadcast(state, {:system, subtype, msg}, msg)
     state
   end
 
@@ -1642,26 +1678,26 @@ defmodule ClaudeWrapper.DuplexSession do
     case RateLimitObservation.from_event(msg) do
       {:ok, observation} ->
         Telemetry.rate_limit(observation, msg["session_id"] || state.session_id)
-        broadcast(state, {:rate_limit, observation})
+        broadcast(state, {:rate_limit, observation}, msg)
 
       :error ->
-        broadcast(state, {:raw, msg})
+        broadcast(state, {:raw, msg}, msg)
     end
 
     state
   end
 
   defp dispatch(msg, state) do
-    broadcast(state, {:raw, msg})
+    broadcast(state, {:raw, msg}, msg)
     state
   end
 
-  defp complete_turn(msg, from, state) do
+  defp complete_turn(msg, state) do
     result = Result.from_json(msg)
-    broadcast(state, {:result, result})
+    broadcast(state, {:result, result}, msg)
     # An API-error result is returned as a typed error (#316); subscribers
     # still see the result itself.
-    reply_turn(from, Query.classify_api_error(result, nil, nil, nil))
+    reply_turn(state.pending_turn, Query.classify_api_error(result, nil, nil, nil))
     state = clear_turn_guards(state)
 
     Telemetry.duplex_turn_stop(
@@ -1714,7 +1750,7 @@ defmodule ClaudeWrapper.DuplexSession do
     end
   end
 
-  defp start_turn(prompt, from, caller, timeout, state) do
+  defp start_turn(prompt, pending_turn, caller, timeout, state) do
     # The uuid comes back on this prompt's result as user_message_uuid(s),
     # which is how the turn is matched to its result (#321).
     uuid = uuid4()
@@ -1733,7 +1769,7 @@ defmodule ClaudeWrapper.DuplexSession do
         {:ok,
          %{
            state
-           | pending_turn: {from, []},
+           | pending_turn: pending_turn,
              turn_uuid: uuid,
              turn_span: span,
              turn_timer: turn_timer(uuid, timeout),
@@ -1759,10 +1795,10 @@ defmodule ClaudeWrapper.DuplexSession do
   # Interrupt the turn and keep it pending, with no caller, until its result
   # arrives (Claude Code 2.1.312 writes one after an interrupt); then the
   # session accepts the next prompt (#323).
-  defp abandon_turn(%{pending_turn: {_from, events}} = state) do
+  defp abandon_turn(state) do
     write_interrupt(state)
     state = clear_turn_guards(state)
-    %{state | pending_turn: {:abandoned, events}}
+    %{state | pending_turn: {:abandoned, nil}}
   end
 
   # An interrupt whose control_response no caller waits for; the reply
@@ -1780,12 +1816,12 @@ defmodule ClaudeWrapper.DuplexSession do
     :ok
   end
 
-  defp reply_turn(:abandoned, _outcome), do: :ok
+  defp reply_turn({:abandoned, nil}, _outcome), do: :ok
 
-  defp reply_turn({:async, caller, ref}, outcome),
+  defp reply_turn({{:async, caller}, ref}, outcome),
     do: Kernel.send(caller, {:duplex_turn, ref, outcome})
 
-  defp reply_turn(from, outcome), do: GenServer.reply(from, outcome)
+  defp reply_turn({from, _ref}, outcome), do: GenServer.reply(from, outcome)
 
   # A random (version 4) UUID.
   defp uuid4 do
@@ -1856,20 +1892,31 @@ defmodule ClaudeWrapper.DuplexSession do
     end
   end
 
-  defp broadcast(%{subscribers: subs}, _event) when map_size(subs) == 0, do: :ok
+  defp broadcast(state, event, msg \\ nil)
 
-  defp broadcast(%{subscribers: subs}, event) do
-    Enum.each(subs, fn {pid, _ref} ->
-      Process.send(pid, {:claude, event}, [])
+  defp broadcast(%{subscribers: subs}, _event, _msg) when map_size(subs) == 0, do: :ok
+
+  defp broadcast(state, event, msg) do
+    ref = frame_ref(state, msg)
+
+    Enum.each(state.subscribers, fn {pid, {_monitor, tag_turns}} ->
+      message = if tag_turns, do: {:claude, ref, event}, else: {:claude, event}
+      Process.send(pid, message, [])
     end)
   end
+
+  defp frame_ref(%{pending_turn: {_, ref}, turn_uuid: uuid}, msg) when not is_nil(msg) do
+    if correlated?(msg, uuid), do: ref
+  end
+
+  defp frame_ref(_state, _msg), do: nil
 
   defp drop_subscriber(state, pid) do
     case Map.pop(state.subscribers, pid) do
       {nil, _} ->
         state
 
-      {ref, rest} ->
+      {{ref, _}, rest} ->
         Process.demonitor(ref, [:flush])
         %{state | subscribers: rest}
     end
@@ -1883,8 +1930,8 @@ defmodule ClaudeWrapper.DuplexSession do
 
   defp fail_pending_turn(%{pending_turn: nil} = state, _reason), do: state
 
-  defp fail_pending_turn(%{pending_turn: {from, _}} = state, reason) do
-    reply_turn(from, {:error, fail_reason_to_error(reason)})
+  defp fail_pending_turn(state, reason) do
+    reply_turn(state.pending_turn, {:error, fail_reason_to_error(reason)})
     Telemetry.duplex_turn_exception(state.turn_span, reason)
     state = clear_turn_guards(state)
     %{state | pending_turn: nil, turn_uuid: nil, turn_span: nil}
