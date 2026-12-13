@@ -2200,7 +2200,9 @@ defmodule ClaudeWrapper.DuplexSession do
     do: command_ref(state, msg["command_uuid"])
 
   defp frame_ref(%{idle_inputs: [_ | _]}, %{"type" => "system", "subtype" => subtype})
-       when subtype in ["init", "status"], do: nil
+       when subtype in ["init", "status"] do
+    nil
+  end
 
   defp frame_ref(%{pending_turn: {_, ref}} = state, msg) when not is_nil(msg) do
     if correlated?(msg, state) and not foreign_echo?(msg, state), do: ref
