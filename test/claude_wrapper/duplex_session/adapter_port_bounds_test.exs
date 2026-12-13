@@ -120,6 +120,19 @@ defmodule ClaudeWrapper.DuplexSession.AdapterPortBoundsTest do
                DuplexSession.shutdown(pid)
     end
 
+    test "a child exiting mid-turn sends a terminal event with no turn ref", %{tmp_dir: dir} do
+      pid = start(dir, "read -r prompt\nexit 3\n")
+      :ok = DuplexSession.unsubscribe(pid)
+      :ok = DuplexSession.subscribe(pid, tag_turns: true)
+      {:ok, ref} = DuplexSession.send_async(pid, "start")
+
+      assert_receive {:claude, nil,
+                      {:transport_terminal, %TransportTerminal{evidence: {:exit_status, 3}}}},
+                     5_000
+
+      assert_receive {:duplex_turn, ^ref, {:error, _}}, 5_000
+    end
+
     test "a child that exits reports its tail and removes the file", %{tmp_dir: dir} do
       pid = start(dir, gate(dir) <> "echo exiting-3 >&2\nexit 3\n")
       go(dir)

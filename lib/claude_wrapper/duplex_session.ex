@@ -149,6 +149,12 @@ defmodule ClaudeWrapper.DuplexSession do
   > back-pressure at the subscriber (drain promptly, or unsubscribe)
   > if that is a concern.
 
+  Repeating a subscription in the same mode returns `:ok`. Requesting a
+  different mode returns `{:error, {:already_subscribed, current_mode}}`,
+  where `current_mode` is `:plain` or `:tagged`. Call `unsubscribe/1` first
+  to switch modes. `ClaudeWrapper.Stream` reuses either subscription and
+  leaves it in place after enumeration.
+
   ## Turn-tagged subscriptions
 
   With `subscribe(pid, tag_turns: true)`, each event above arrives as
@@ -303,7 +309,7 @@ defmodule ClaudeWrapper.DuplexSession do
           turn_monitor: reference() | nil,
           cancel_on_caller_exit: boolean(),
           pending_control: %{String.t() => GenServer.from()},
-          subscribers: %{pid() => {reference(), boolean()}},
+          subscribers: %{pid() => {reference(), :plain | :tagged}},
           on_permission: permission_handler(),
           on_control_request: control_handler(),
           exit_status: exit_status(),
@@ -518,6 +524,8 @@ defmodule ClaudeWrapper.DuplexSession do
   @spec session_id(GenServer.server()) :: String.t() | nil
   def session_id(server), do: GenServer.call(server, :session_id)
 
+  @typep subscription_error :: {:error, {:already_subscribed, :plain | :tagged}}
+
   @doc """
   Subscribe the calling process to streaming events.
 
@@ -525,21 +533,37 @@ defmodule ClaudeWrapper.DuplexSession do
   module doc for the event vocabulary. The subscriber is monitored;
   if it exits, it is automatically removed.
 
-  Subscribing the same process twice is a no-op.
+  Repeating a plain subscription returns `:ok`. An existing tagged
+  subscription returns `{:error, {:already_subscribed, :tagged}}`.
   """
-  @spec subscribe(GenServer.server()) :: :ok
+  @spec subscribe(GenServer.server()) :: :ok | subscription_error()
   def subscribe(server), do: subscribe(server, [])
 
   @doc """
   Subscribe the calling process, optionally tagging events with turn references.
 
   Set `:tag_turns` to `true` for `{:claude, ref_or_nil, event}` messages.
-  See the module documentation for attribution around interrupts. The
-  first subscription stays in effect until `unsubscribe/1`.
+  Repeating the same mode returns `:ok`. A different mode returns
+  `{:error, {:already_subscribed, current_mode}}` with `:plain` or `:tagged`.
+  Use `unsubscribe/1` before changing modes. See the module documentation
+  for attribution around interrupts.
   """
-  @spec subscribe(GenServer.server(), tag_turns: boolean()) :: :ok
+  @spec subscribe(GenServer.server(), tag_turns: boolean()) :: :ok | subscription_error()
   def subscribe(server, opts) do
-    GenServer.call(server, {:subscribe, self(), Keyword.get(opts, :tag_turns, false)})
+    mode = if Keyword.get(opts, :tag_turns, false), do: :tagged, else: :plain
+
+    case subscribe_with_status(server, mode) do
+      :existing -> :ok
+      reply -> reply
+    end
+  end
+
+  # Stream needs to know whether it owns the subscription it will clean up.
+  @doc false
+  @spec subscribe_with_status(GenServer.server(), :plain | :tagged) ::
+          :ok | :existing | subscription_error()
+  def subscribe_with_status(server, mode) do
+    GenServer.call(server, {:subscribe, self(), mode})
   end
 
   @doc """
@@ -1175,16 +1199,18 @@ defmodule ClaudeWrapper.DuplexSession do
     {:reply, :ok, %{state | exit_waiters: Map.put(state.exit_waiters, ref, pid)}}
   end
 
-  def handle_call({:subscribe, pid, tag_turns}, _from, state) do
-    state =
-      if Map.has_key?(state.subscribers, pid) do
-        state
-      else
-        ref = Process.monitor(pid)
-        %{state | subscribers: Map.put(state.subscribers, pid, {ref, tag_turns})}
-      end
+  def handle_call({:subscribe, pid, mode}, _from, state) do
+    case Map.fetch(state.subscribers, pid) do
+      :error ->
+        subscribers = Map.put(state.subscribers, pid, {Process.monitor(pid), mode})
+        {:reply, :ok, %{state | subscribers: subscribers}}
 
-    {:reply, :ok, state}
+      {:ok, {_, ^mode}} ->
+        {:reply, :existing, state}
+
+      {:ok, {_, current}} ->
+        {:reply, {:error, {:already_subscribed, current}}, state}
+    end
   end
 
   def handle_call({:unsubscribe, pid}, _from, state) do
@@ -1899,8 +1925,8 @@ defmodule ClaudeWrapper.DuplexSession do
   defp broadcast(state, event, msg) do
     ref = frame_ref(state, msg)
 
-    Enum.each(state.subscribers, fn {pid, {_monitor, tag_turns}} ->
-      message = if tag_turns, do: {:claude, ref, event}, else: {:claude, event}
+    Enum.each(state.subscribers, fn {pid, {_monitor, mode}} ->
+      message = if mode == :tagged, do: {:claude, ref, event}, else: {:claude, event}
       Process.send(pid, message, [])
     end)
   end

@@ -3,7 +3,7 @@ defmodule ClaudeWrapper.Stream do
   Lazy `Stream` combinators over a `ClaudeWrapper.DuplexSession` turn.
 
   `DuplexSession` broadcasts a turn's progress to subscribers as
-  `{:claude, event}` messages (see its module doc for the vocabulary).
+  `{:claude, event}` or `{:claude, ref, event}` messages (see its module doc for the vocabulary).
   This module wraps one turn as an Elixir `t:Enumerable.t/0` so the
   events compose with the standard `Stream`/`Enum` toolkit, and adds a
   few decode-and-project combinators on top. It is a pure ergonomic
@@ -30,7 +30,7 @@ defmodule ClaudeWrapper.Stream do
   ## Elements
 
   The foundational `stream/3` yields the same `event` payloads a
-  subscriber receives (the second element of `{:claude, event}`):
+  subscriber receives, stripping either message envelope:
   `{:system_init, session_id}`, `{:assistant, msg}`, `{:stream_event,
   raw}`, `{:user, msg}`, any `{:unsolicited_result, %Result{}}` (a
   result that is not this turn's, see `DuplexSession.send/3`), and the
@@ -40,7 +40,8 @@ defmodule ClaudeWrapper.Stream do
 
   ## Early halt
 
-  Halting early (e.g. `Stream.take/2`) stops consumption and unsubscribes.
+  Halting early (e.g. `Stream.take/2`) stops consumption. The stream
+  removes only subscriptions it created.
   By default it does **not** cancel the turn server-side -- the `claude`
   subprocess runs the turn to completion. Start the session with
   `cancel_on_caller_exit: true` to have it interrupt the turn when the
@@ -70,7 +71,9 @@ defmodule ClaudeWrapper.Stream do
   @doc """
   Wrap one `DuplexSession` turn as a lazy stream of `t:event/0` values.
 
-  Enumerating subscribes the calling process, sends `prompt`, and yields
+  Enumeration reuses the caller's plain or tagged subscription, leaving
+  its mode and subscription intact. Otherwise it subscribes for the
+  duration of enumeration. The stream sends `prompt` and yields
   each broadcast event in arrival order, ending with the terminal
   `{:result, %Result{}}` (or `{:error, %Error{}}`).
 
@@ -192,7 +195,13 @@ defmodule ClaudeWrapper.Stream do
   # -- internals -----------------------------------------------------
 
   defp start_turn(session, prompt, timeout) do
-    :ok = DuplexSession.subscribe(session)
+    subscribed_here =
+      case DuplexSession.subscribe_with_status(session, :plain) do
+        :ok -> true
+        :existing -> false
+        {:error, {:already_subscribed, _mode}} -> false
+      end
+
     parent = self()
 
     # spawn_monitor, not Task.async: a Task links to the consumer, so a
@@ -207,18 +216,18 @@ defmodule ClaudeWrapper.Stream do
         )
       end)
 
-    %{session: session, pid: pid, ref: ref, done: false}
+    %{session: session, pid: pid, ref: ref, done: false, subscribed_here: subscribed_here}
   end
 
   defp next_event(%{done: true} = acc), do: {:halt, acc}
 
   defp next_event(%{ref: ref} = acc) do
     receive do
-      {:claude, {:result, _result} = event} ->
-        {[event], %{acc | done: true}}
-
       {:claude, event} ->
-        {[event], acc}
+        yield_event(event, acc)
+
+      {:claude, _turn_ref, event} ->
+        yield_event(event, acc)
 
       # The send process finished. A successful turn already broadcast
       # {:result, _} (we halt on that, above); reaching the outcome
@@ -238,12 +247,15 @@ defmodule ClaudeWrapper.Stream do
     end
   end
 
-  defp cleanup(%{session: session, pid: pid, ref: ref}) do
+  defp yield_event({:result, _} = event, acc), do: {[event], %{acc | done: true}}
+  defp yield_event(event, acc), do: {[event], acc}
+
+  defp cleanup(%{session: session, pid: pid, ref: ref, subscribed_here: subscribed_here}) do
     # The session may already be dead (an abnormal close is exactly the case the
     # :duplex_closed terminal covers); swallow the exit so the Stream.resource
     # after-callback still completes cleanly instead of crashing the consumer.
     try do
-      DuplexSession.unsubscribe(session)
+      if subscribed_here, do: DuplexSession.unsubscribe(session)
     catch
       :exit, _ -> :ok
     end

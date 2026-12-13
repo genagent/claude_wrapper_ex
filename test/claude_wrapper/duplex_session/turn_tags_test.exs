@@ -9,6 +9,24 @@ defmodule ClaudeWrapper.DuplexSession.TurnTagsTest do
     %{session: session, stub: stub}
   end
 
+  test "only the same mode is idempotent and a conflict keeps the original mode", ctx do
+    session = ctx.session
+    assert :ok = DuplexSession.subscribe(session, tag_turns: true)
+    assert {:error, {:already_subscribed, :tagged}} = DuplexSession.subscribe(session)
+    Test.emit(ctx.stub, %{"type" => "assistant"})
+    assert_receive {:claude, nil, {:assistant, _}}
+
+    :ok = DuplexSession.unsubscribe(session)
+    assert :ok = DuplexSession.subscribe(session)
+    assert :ok = DuplexSession.subscribe(session, tag_turns: false)
+
+    assert {:error, {:already_subscribed, :plain}} =
+             DuplexSession.subscribe(session, tag_turns: true)
+
+    Test.emit(ctx.stub, %{"type" => "assistant"})
+    assert_receive {:claude, {:assistant, _}}
+  end
+
   test "consecutive turns tag every event and preserve absent and empty results", ctx do
     Test.emit(ctx.stub, %{"type" => "assistant"})
     assert_receive {:claude, nil, {:assistant, _}}
@@ -22,6 +40,10 @@ defmodule ClaudeWrapper.DuplexSession.TurnTagsTest do
 
         Test.emit(ctx.stub, [
           %{"type" => "system", "subtype" => "init", "session_id" => "s"},
+          %{"type" => "system", "subtype" => "status"},
+          %{"type" => "rate_limit_event", "rate_limit_info" => %{"status" => "allowed_warning"}},
+          %{"type" => "unknown"},
+          %{"type" => "control_cancel_request", "request_id" => "cancel"},
           Test.text_delta("hello"),
           %{"type" => "assistant"},
           %{"type" => "user"},
@@ -29,6 +51,10 @@ defmodule ClaudeWrapper.DuplexSession.TurnTagsTest do
         ])
 
         assert_receive {:claude, ^ref, {:system_init, "s"}}
+        assert_receive {:claude, ^ref, {:system, "status", _}}
+        assert_receive {:claude, ^ref, {:rate_limit, %{status: "allowed_warning"}}}
+        assert_receive {:claude, ^ref, {:raw, %{"type" => "unknown"}}}
+        assert_receive {:claude, ^ref, {:control_cancel, "cancel"}}
         assert_receive {:claude, ^ref, {:stream_event, _}}
         assert_receive {:claude, ^ref, {:assistant, _}}
         assert_receive {:claude, ^ref, {:user, _}}
