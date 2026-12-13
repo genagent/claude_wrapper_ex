@@ -5,6 +5,10 @@ defmodule ClaudeWrapper.Result do
   Maps to the Rust `QueryResult` -- the parsed JSON output from
   `--output-format json`.
 
+  `raw` holds the original decoded map passed to `from_json/1`. Use
+  `Map.fetch(result.raw, "result")` to distinguish a missing key from an
+  empty string. Both yield `""` in the normalized `result` field.
+
   ## Cost
 
   `cost_usd` is the CLI's running total for the session, not the cost of
@@ -25,6 +29,7 @@ defmodule ClaudeWrapper.Result do
           duration_ms: non_neg_integer() | nil,
           num_turns: non_neg_integer() | nil,
           is_error: boolean(),
+          raw: map(),
           extra: map()
         }
 
@@ -47,6 +52,7 @@ defmodule ClaudeWrapper.Result do
     :duration_ms,
     :num_turns,
     is_error: false,
+    raw: %{},
     extra: %{}
   ]
 
@@ -56,6 +62,7 @@ defmodule ClaudeWrapper.Result do
   @spec from_json(map()) :: t()
   def from_json(data) when is_map(data) do
     %__MODULE__{
+      raw: data,
       result: data["result"] || "",
       session_id: data["session_id"],
       cost_usd: data["total_cost_usd"] || data["cost_usd"],

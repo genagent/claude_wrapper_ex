@@ -87,6 +87,33 @@ defmodule ClaudeWrapper.StreamTest do
   end
 
   describe "stream/3 elements" do
+    @tag timeout: 5_000
+    test "consumes tagged events through the result and preserves the host subscription" do
+      {:ok, session, stub} = ClaudeWrapper.Test.start_session()
+      :ok = DuplexSession.subscribe(session, tag_turns: true)
+      ClaudeWrapper.Test.stub(stub, [text_delta("Hi"), result_event()])
+
+      assert %{text: "Hi", result: %Result{result: "ok"}} =
+               session |> CWStream.stream("hello") |> CWStream.collect()
+
+      ClaudeWrapper.Test.emit(stub, text_delta("after"))
+      assert_receive {:claude, nil, {:stream_event, _}}
+    end
+
+    test "cleanup removes only a plain subscription opened by the stream" do
+      {:ok, session, stub} = ClaudeWrapper.Test.start_session()
+      ClaudeWrapper.Test.stub(stub, [result_event()])
+      assert %Result{} = session |> CWStream.stream("first") |> CWStream.final_result()
+      assert :ok = DuplexSession.subscribe(session, tag_turns: true)
+      :ok = DuplexSession.unsubscribe(session)
+
+      :ok = DuplexSession.subscribe(session)
+      ClaudeWrapper.Test.stub(stub, [result_event()])
+      assert %Result{} = session |> CWStream.stream("second") |> CWStream.final_result()
+      ClaudeWrapper.Test.emit(stub, text_delta("after"))
+      assert_receive {:claude, {:stream_event, _}}
+    end
+
     test "yields decoded events ending with the terminal {:result, _}" do
       pid = start_with_fake_claude()
       feed_turn(pid, [text_delta("Hi"), result_event()])
