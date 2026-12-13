@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.24.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.23.0...v0.24.0) (2026-12-13)
+
+
+### Features
+
+* **duplex:** support turn priorities and context injection ([#386](https://github.com/genagent/claude_wrapper_ex/issues/386)) ([ee703c8](https://github.com/genagent/claude_wrapper_ex/commit/ee703c84a919d2198920c5ed05e19b07c078e830))
+* **duplex:** tag subscriber events by turn and preserve raw results ([#384](https://github.com/genagent/claude_wrapper_ex/issues/384)) ([1e209be](https://github.com/genagent/claude_wrapper_ex/commit/1e209bea9573d0003aca02e5ef55d706ac3bcf76))
+
 ## [0.23.0](https://github.com/genagent/claude_wrapper_ex/compare/v0.22.0...v0.23.0) (2026-12-09)
 
 
